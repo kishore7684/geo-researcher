@@ -9,11 +9,15 @@ from backend.services.workspace_queue import Queue
 from backend.services.execution_state import read_state
 from backend.services import research_bundle, dependency_manager, workspace_count_review as count_review
 from backend.services import workspace_objective
+from backend.services.remote_import import ImportManager
 
 @asynccontextmanager
 async def lifespan(app):
     app.state.store=Store();app.state.queue=Queue(app.state.store);app.state.queue.start()
-    try:yield
+    try:
+        app.state.remote_imports=ImportManager(app.state.store)
+        try:yield
+        finally:app.state.remote_imports.shutdown()
     finally:app.state.queue.shutdown()
 
 app=FastAPI(title='GEO Researcher local workspace',version='2.23.1',lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
@@ -94,6 +98,26 @@ async def upload(pid:str,name:str,request:Request,owner:str=Depends(user),s:Stor
 @app.delete('/projects/{pid}/inputs/{name}')
 def delete_input(pid:str,name:str,owner:str=Depends(user),s:Store=Depends(store)):
     s.delete_input(owner,pid,name);return {'deleted':True}
+
+class RemoteInput(BaseModel):
+    url:str=Field(min_length=1,max_length=2048)
+    name:str=Field(default="",max_length=160)
+
+def imports(request:Request):
+    return request.app.state.remote_imports
+
+@app.get('/projects/{pid}/imports')
+def list_imports(pid:str,owner:str=Depends(user),manager:ImportManager=Depends(imports)):
+    return manager.list(owner,pid)
+
+@app.post('/projects/{pid}/imports',status_code=202)
+def start_import(pid:str,data:RemoteInput,owner:str=Depends(user),manager:ImportManager=Depends(imports)):
+    return manager.start(owner,pid,data.url,data.name)
+
+@app.post('/projects/{pid}/imports/{iid}/cancel')
+def cancel_import(pid:str,iid:str,owner:str=Depends(user),manager:ImportManager=Depends(imports)):
+    return manager.cancel(owner,pid,iid)
+
 @app.post('/projects/{pid}/jobs',status_code=202)
 def submit(pid:str,data:Submit,owner:str=Depends(user),s:Store=Depends(store)):return workspace_objective.submit(s,owner,pid,data.profiles,data.resource,data.rate,data.previous)
 @app.get('/jobs')

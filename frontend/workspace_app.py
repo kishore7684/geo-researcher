@@ -4,6 +4,7 @@ import streamlit as st
 from urllib.parse import quote
 from workspace_help import hint,glossary
 from workspace_count_review import wizard as review_wizard, contrast_controls
+from workspace_remote_import import import_panel
 API='http://127.0.0.1:8011'
 st.set_page_config(page_title='GEO Researcher Workspace',layout='wide')
 st.title('GEO Researcher')
@@ -54,7 +55,7 @@ def project_page(resources):
             if st.form_submit_button('Create project'):
                 p=call('POST','/projects',json=dict(title=name,accession=accession,objective=objective));st.session_state['project_select']=p['id'];refresh()
     projects=call('GET','/projects')
-    if not projects:st.info('Create your first project to upload inputs and queue a job.');return
+    if not projects:st.info('Create your first project to import or upload inputs and queue a job.');return
     mapping={p['id']:p for p in projects}
     pid=st.selectbox('Your research projects',list(mapping),format_func=lambda x:f"{mapping[x]['title']} · {mapping[x]['accession'] or 'Custom dataset'}",key='project_select')
     p=mapping[pid]
@@ -64,7 +65,10 @@ def project_page(resources):
         if st.form_submit_button('Save changes'):
             call('PUT','/projects/'+pid,json=dict(title=title,objective=objective,accession=accession));refresh()
     st.subheader('Processed input files')
-    st.caption('Upload processed GEO or custom research files and any reviewed sample_metadata.tsv or reviewed_count_selection.json. Maximum 32 MiB per file, 128 MiB per project. Existing files are not overwritten.')
+    st.caption('Import a public dataset by link or upload local/private research files. Total project allowance: 128 MiB. Existing files are not overwritten.')
+    import_panel(pid,call,refresh)
+    st.markdown('**Upload local or private files**')
+    st.caption('Maximum 32 MiB per uploaded file. You can also upload reviewed sample_metadata.tsv and reviewed_count_selection.json here.')
     uploads=st.file_uploader('Add files',accept_multiple_files=True,key='upload_'+pid,help='Only supported data formats, no executable scripts or arbitrary filesystem locations.')
     if st.button('Upload selected files',key='add_'+pid,disabled=not uploads):
         st.session_state.pop('count_review_'+pid,None)
