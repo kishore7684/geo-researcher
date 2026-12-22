@@ -22,6 +22,8 @@ from backend.services.matrix_inspection import requested_inspection, selected_fi
 from backend.services import reviewed_single_cell as single_cell
 from backend.services.library_contract import guidance, check_python_api
 from backend.services.stage_validation import resolve_obvious_paths, validate_code, validate_output
+from backend.services.stage_handoff import (artifact_schema, repair_missing_stdlib_imports,
+    passthrough_spec, validate_passthrough, runtime_refusal, contradicted_column_absence)
 
 PROJECT = Path(__file__).resolve().parents[2]
 ROOT = PROJECT/'data'/'dynamic_runs_v2'
@@ -134,6 +136,8 @@ def artifacts(folder):
         item={'name':p.name,'bytes':size}
         if p.name.lower().endswith(('.csv','.tsv','.txt','.md','.json')):
             with p.open('rb') as f: item['preview']=f.read(650).decode('utf-8','replace')
+        schema=artifact_schema(p)
+        if schema is not None:item['schema']=schema
         result.append(item)
     if not result: raise ValueError('No nonempty output files')
     return result
@@ -223,7 +227,10 @@ def worker(run,state,source,metadata,plan):
                 instruction='R DESeq2 only. Read /previous/preprocess/counts.tsv (gene_id then raw columns), sample_identifiers.tsv and qc.json. Read /inputs/sample_metadata.tsv with sample_id, condition, biological_unit; align counts by exact sample_id. Treat it as researcher-reviewed design, not independent proof. Never infer biological independence. Block if design/contrast cannot be established. Write /work/deseq2_results.tsv with gene_id, log2FoldChange, pvalue, padj; /work/methods.txt stating design, contrast, provenance and limitations.'
             if count_spec and stage=='report':
                 instruction='Use /previous/analysis/deseq2_results.tsv and methods.txt. Generate real PNG plot(s) from actual results and /work/report.txt. Do not rerun inference or invent results.'
+            if stage=='preprocess' and not (inspection or sc_spec or count_spec) and passthrough_spec(state['objective']):
+                instruction += ' Explicit table pass-through requested: preserve every original column name, order, row and value; save without adding an index.'
             feedback=''
+            last_runtime_failure=''
             done=False
             retry_result=None
             for attempt in (1,2,3):
@@ -266,11 +273,16 @@ def worker(run,state,source,metadata,plan):
                             raise ValueError('Reporting must read actual completed analysis artifacts and save the requested report. No new inference is required; report available results and limitations. Model reason: '+result['reason'])
                         if stage=='preprocess':
                             raise ValueError('Preprocessing must generate inspection/QC code; do not block before execution. Model reason: '+result['reason'])
+                        if stage=='analysis' and (runtime_refusal(result['reason'],last_runtime_failure) or contradicted_column_absence(result['reason'],history)):
+                            raise ValueError('Previous error was a script execution failure, not established scientific infeasibility. Inspect actual prepared file headers and repair the code; never invent missing data. '+result['reason'])
                         if contradicted_raw_absence(result['reason'],exploration):
                             raise ValueError('Model refusal contradicts measured raw-column evidence. Reinspect data_profile.json and distinguish numerical availability from scientific design. '+result['reason'])
                         record['status']='blocked'; save(run,state,status='blocked',error=result['reason']); return
                     script=scriptdir/(stage+('.py' if result['language']=='python' else '.R'))
                     code=resolve_obvious_paths(result['code'],inventory) if record['generator'] in ('llm','llm_retry_same_script') else result['code']
+                    if record['generator']!='deterministic' and result['language']=='python':
+                        code,repaired=repair_missing_stdlib_imports(code)
+                        if repaired:record['code_repairs']=['Inserted missing standard-library import: '+name for name in repaired]
                     validate_code(code,stage,result['language'],bool(count_spec))
                     if record['generator']!='deterministic': reject_install_commands(code)
                     if result['language']=='python': compile(code,'<generated>','exec')
@@ -296,6 +308,7 @@ def worker(run,state,source,metadata,plan):
                     control.check()
                     record.update(exit_code=rc,log_tail=tail)
                     if rc:
+                        last_runtime_failure=f'Script exit {rc}: {tail}'
                         missing=error_profile(tail)-dependencies.active
                         if missing and attempt<3 and record['generator']!='deterministic':
                             dependencies.ensure(missing,installing)
@@ -309,6 +322,8 @@ def worker(run,state,source,metadata,plan):
                     if sc_spec and not single_cell.REQUIRED[stage].issubset({a['name'] for a in outputs}):
                         raise ValueError('Missing required reviewed single-cell artifacts')
                     validate_output(out,stage,bool(count_spec))
+                    if stage=='preprocess' and not (inspection or sc_spec or count_spec):
+                        validate_passthrough(state['objective'],inputs,out)
                     # Only successful, regular artifacts are available to downstream stages.
                     target=previous/stage
                     shutil.copytree(out,target)
@@ -325,7 +340,8 @@ def worker(run,state,source,metadata,plan):
                 except InfrastructureError: raise
                 except (ValueError,SyntaxError,KeyError,TypeError) as e:
                     control.check()
-                    feedback=str(e)[-850:]
+                    message=str(e)
+                    feedback=message if len(message)<=850 else message[:180]+' … '+message[-650:]
                     if feedback=='No nonempty output files':
                         feedback += '. Save computed output explicitly to /work/inspection.json, /work/results.tsv, or another appropriate nonempty file. print(), df.head(), and plots alone do not save files.'
                     record.update(status='retryable_error',error=feedback)
