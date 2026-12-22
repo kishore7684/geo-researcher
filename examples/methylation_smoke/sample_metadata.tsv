@@ -1,0 +1,9 @@
+sample_id	condition	biological_unit
+C1	Control	UNIT_0
+C2	Control	UNIT_1
+C3	Control	UNIT_2
+C4	Control	UNIT_3
+T1	Treatment	UNIT_4
+T2	Treatment	UNIT_5
+T3	Treatment	UNIT_6
+T4	Treatment	UNIT_7

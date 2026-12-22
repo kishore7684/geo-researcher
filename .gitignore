@@ -177,3 +177,35 @@ venv.bak/
 .webassets-cache
 wheels/
 #   you could uncomment the following to ignore the entire vscode folder
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
+
+# Research datasets and execution outputs
+/data/
+/qa_reports/
+*.log
+
+# Local backups and patches
+backup_*/
+*.zip
+
+# Frontend dependencies
+node_modules/
+dist/
+
+# IDE settings
+.vscode/
+.idea/

@@ -32,3 +32,50 @@ def adjust_step():
         why="Diagnose inflated lambda: refit paired model with chip, then with global methylation",
         param_schema={"dir": {"type": "str", "required": True, "must_exist": True}},
         expected_outputs=[], validators=[_validate], version_cmd=["Rscript", "--version"], timeout=3600)
+
+SCRIPT2 = Path.home() / "geo-research-copilot/backend/services/dmp_control_adjusted.R"
+
+def _validate2(res, wd):
+    r = json.load(open(Path(res["params"]["dir"]) / "dmp_control_adjusted_summary.json"))
+    return [Check("INFO", "model", f"{x['model']}: lambda={x['lambda']}, FDR<0.05 hits={x['fdr05']}, p<0.001={x['p001']}")
+            for x in r["models"]]
+
+def adjust_control_step():
+    return StepSpec("dmp_control_adjusted", "Rscript", lambda p, wd: ["Rscript", SCRIPT2, p["dir"]],
+        why="Refit T1 vs control with chip (and global methylation as a sensitivity check)",
+        param_schema={"dir": {"type": "str", "required": True, "must_exist": True}},
+        expected_outputs=[], validators=[_validate2], version_cmd=["Rscript", "--version"], timeout=3600)
+
+SCRIPT0 = Path.home() / "geo-research-copilot/backend/services/dmp_analysis.R"
+
+def _dmp_validate(res, wd):
+    r = json.load(open(Path(res["params"]["dir"]) / "dmp_summary.json"))
+    out = []
+    for k, v in r.items():
+        out.append(Check("INFO", "hits", f"{k}: {v['fdr05']} at FDR<0.05, {v['p001']} with p<0.001"))
+        if v["lambda"] > 1.5:
+            out.append(Check("WARN", "lambda", f"{k}: lambda={v['lambda']}, p-values not calibrated"))
+    return out
+
+def dmp_step():
+    return StepSpec("dmp_limma", "Rscript", lambda p, wd: ["Rscript", SCRIPT0, p["dir"]],
+        why="Paired T1 vs T2 and T1 vs control limma on M-values",
+        param_schema={"dir": {"type": "str", "required": True, "must_exist": True}},
+        expected_outputs=[], validators=[_dmp_validate], version_cmd=["Rscript", "--version"], timeout=3600)
+
+SCRIPT0 = Path.home() / "geo-research-copilot/backend/services/dmp_analysis.R"
+
+def _dmp_validate(res, wd):
+    r = json.load(open(Path(res["params"]["dir"]) / "dmp_summary.json"))
+    out = []
+    for k, v in r.items():
+        out.append(Check("INFO", "hits", f"{k}: {v['fdr05']} at FDR<0.05, {v['p001']} with p<0.001"))
+        if v["lambda"] > 1.5:
+            out.append(Check("WARN", "lambda", f"{k}: lambda={v['lambda']}, p-values not calibrated"))
+    return out
+
+def dmp_step():
+    return StepSpec("dmp_limma", "Rscript", lambda p, wd: ["Rscript", SCRIPT0, p["dir"]],
+        why="Paired T1 vs T2 and T1 vs control limma on M-values",
+        param_schema={"dir": {"type": "str", "required": True, "must_exist": True}},
+        expected_outputs=[], validators=[_dmp_validate], version_cmd=["Rscript", "--version"], timeout=3600)

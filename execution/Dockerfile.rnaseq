@@ -1,0 +1,13 @@
+FROM bioconductor/bioconductor_docker:RELEASE_3_14
+
+LABEL maintainer="GEO Research Copilot"
+LABEL description="Reproducible bulk RNA-seq environment with DESeq2"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN Rscript -e 'BiocManager::install("DESeq2", version="3.14", ask=FALSE, update=FALSE)' \
+    && Rscript -e 'stopifnot(requireNamespace("DESeq2", quietly=TRUE))'
+
+WORKDIR /workspace
+
+CMD ["R"]

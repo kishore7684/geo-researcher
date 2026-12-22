@@ -2,7 +2,7 @@
 
 from sqlmodel import SQLModel, Field
 from typing import Optional, List
-from datetime import datetime
+from datetime import datetime, timezone
 
 class PipelineStep(SQLModel):
     step_id: int
@@ -29,4 +29,4 @@ class PipelinePlanDB(SQLModel, table=True):
     accession: str
     analysis_id: str
     plan_json: str
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

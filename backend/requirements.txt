@@ -5,3 +5,7 @@ pydantic
 sqlmodel
 python-dotenv
 requests
+numpy
+pandas
+scipy
+python-multipart

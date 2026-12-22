@@ -1,7 +1,7 @@
 # backend/models/research.py
 from sqlmodel import SQLModel, Field
 from typing import Optional, List
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 
 class ResearchOption(SQLModel):
@@ -18,4 +18,4 @@ class ResearchPlan(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     accession: str
     options_json: str                # JSON list of ResearchOption
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
