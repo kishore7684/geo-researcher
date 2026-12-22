@@ -23,7 +23,7 @@ from backend.services import reviewed_single_cell as single_cell
 from backend.services.library_contract import guidance, check_python_api
 from backend.services.stage_validation import resolve_obvious_paths, validate_code, validate_output
 from backend.services.stage_handoff import (artifact_schema, repair_missing_stdlib_imports,
-    passthrough_spec, validate_passthrough, runtime_refusal, contradicted_column_absence)
+    passthrough_spec, validate_passthrough, runtime_refusal, contradicted_column_absence, repair_numpy_json_scalars)
 
 PROJECT = Path(__file__).resolve().parents[2]
 ROOT = PROJECT/'data'/'dynamic_runs_v2'
@@ -283,6 +283,8 @@ def worker(run,state,source,metadata,plan):
                     if record['generator']!='deterministic' and result['language']=='python':
                         code,repaired=repair_missing_stdlib_imports(code)
                         if repaired:record['code_repairs']=['Inserted missing standard-library import: '+name for name in repaired]
+                        code,json_count=repair_numpy_json_scalars(code)
+                        if json_count:record.setdefault('code_repairs',[]).append(f'Added numeric-only NumPy scalar JSON encoder to {json_count} call(s)')
                     validate_code(code,stage,result['language'],bool(count_spec))
                     if record['generator']!='deterministic': reject_install_commands(code)
                     if result['language']=='python': compile(code,'<generated>','exec')

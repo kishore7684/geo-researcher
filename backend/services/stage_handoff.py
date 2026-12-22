@@ -8,6 +8,7 @@ import csv
 import io
 import json
 import re
+import tokenize
 from itertools import zip_longest
 from pathlib import Path
 
@@ -105,6 +106,109 @@ def repair_missing_stdlib_imports(code):
     repaired=''.join(lines)
     compile(repaired,'<generated>','exec')
     return repaired,names
+
+def repair_numpy_json_scalars(code):
+    """Add a numeric-only default encoder to unambiguous stdlib JSON calls.
+
+    Preserve the generated computation, existing custom encoders and original
+    source/comments. Only direct calls on a single top-level json module import
+    qualify; skip rebinding, wildcard imports and dynamic keyword arguments.
+    The callback executes in the existing isolated analysis container.
+    """
+    if '\r' in code or any(c in code for c in ('\v','\f','\x1c','\x1d','\x1e')):return code,0
+    tree=ast.parse(code)
+    helper='_geo_encode_numpy_scalar'
+    nodes=list(ast.walk(tree))
+    # Avoid changing scripts with existing names or potentially ambiguous imports.
+    if any(isinstance(n,ast.ImportFrom) and any(a.name=='*' for a in n.names) for n in nodes):
+        return code,0
+    if re.search(r'\b'+helper+r'\b',code):return code,0
+    imports=[(n,a) for n in tree.body if isinstance(n,ast.Import)
+             for a in n.names if a.name=='json']
+    if len(imports)!=1:return code,0
+    owner,alias=imports[0];name=alias.asname or 'json'
+    parents={child:parent for parent in nodes for child in ast.iter_child_nodes(parent)}
+    for n in nodes:
+        if isinstance(n,ast.Name) and n.id==name:
+            # A module passed around, rebound or mutated is not unambiguous.
+            parent=parents.get(n)
+            if not (isinstance(n.ctx,ast.Load) and isinstance(parent,ast.Attribute)
+                    and isinstance(parent.ctx,ast.Load)):return code,0
+        elif isinstance(n,ast.arg) and n.arg==name:return code,0
+        elif isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef,ast.ExceptHandler,ast.MatchAs,ast.MatchStar)) and n.name==name:return code,0
+        elif isinstance(n,ast.MatchMapping) and n.rest==name:return code,0
+        elif isinstance(n,(ast.Import,ast.ImportFrom)):
+            if any((a.asname or a.name.split('.')[0])==name and not (n is owner and a is alias) for a in n.names):return code,0
+        elif hasattr(ast,'TypeAlias') and isinstance(n,ast.TypeAlias) and getattr(n.name,'id',None)==name:return code,0
+        elif isinstance(n,(ast.Global,ast.Nonlocal)) and name in n.names:return code,0
+        elif type(n).__name__ in ('TypeVar','ParamSpec','TypeVarTuple') and n.name==name:return code,0
+    calls=[n for n in nodes if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute)
+           and isinstance(n.func.value,ast.Name) and n.func.value.id==name
+           and n.func.attr in ('dump','dumps')
+           and not any(isinstance(a,ast.Starred) for a in n.args)
+           and not any(k.arg in (None,'default','cls') for k in n.keywords)
+           and (n.args or n.keywords)]
+    if not calls:return code,0
+    # AST positions count UTF-8 bytes. Insert at the final closing parenthesis
+    # without reformatting code or disturbing trailing commas/comments.
+    raw=code.encode('utf-8')
+    starts=[0]
+    for line in raw.splitlines(keepends=True):starts.append(starts[-1]+len(line))
+    edits=[]
+    for n in calls:
+        segment=ast.get_source_segment(code,n)
+        try:
+            tokens=[t for t in tokenize.generate_tokens(io.StringIO(segment).readline)
+                    if t.type not in (tokenize.NL,tokenize.NEWLINE,tokenize.COMMENT,tokenize.INDENT,tokenize.DEDENT,tokenize.ENDMARKER)]
+        except (tokenize.TokenError,IndentationError):return code,0
+        if len(tokens)<2 or tokens[-1].string!=')':return code,0
+        offset=starts[n.end_lineno-1]+n.end_col_offset-1
+        if raw[offset:offset+1]!=b')':return code,0
+        prefix='' if tokens[-2].string==',' else ', '
+        edits.append((offset,(prefix+'default='+helper).encode('utf-8')))
+    for offset,replacement in sorted(edits,reverse=True):
+        raw=raw[:offset]+replacement+raw[offset:]
+    # Preserve docstrings, future imports, shebang and coding cookies.
+    insert=0
+    body=tree.body
+    if ast.get_docstring(tree,clean=False) is not None:
+        insert=body[0].end_lineno;body=body[1:]
+    for stmt in body:
+        if isinstance(stmt,ast.ImportFrom) and stmt.module=='__future__':insert=stmt.end_lineno
+        else:break
+    if not insert:
+        lines=code.splitlines()
+        if lines and lines[0].startswith('#!'):insert=1
+        for i,line in enumerate(lines[:2]):
+            if re.match(r'^\s*#.*coding[:=]\s*[-\w.]+',line):insert=max(insert,i+1)
+    offset=starts[insert]
+    # Only native-exact numerical scalars are accepted. No string coercion,
+    # array conversion, rounding, custom-object .item() or precision loss.
+    definition=("\ndef "+helper+"(value):\n"
+                "    import builtins as _b\n"
+                "    import numpy as _np\n"
+                "    if _b.isinstance(value, (_np.integer, _np.floating, _np.bool_)):\n"
+                "        native = value.item()\n"
+                "        if _b.type(native) in (_b.int, _b.float, _b.bool):\n"
+                "            return native\n"
+                "    raise _b.TypeError('Object of type ' + _b.type(value).__name__ + ' is not JSON serializable')\n\n")
+    # If a docstring/future import shares its line with a call, don't risk
+    # inserting the definition after the call. Leave such code untouched.
+    if any(at<offset for at,_ in edits):return code,0
+    repaired=(raw[:offset]+definition.encode('utf-8')+raw[offset:]).decode('utf-8')
+    try:compile(repaired,'<generated>','exec')
+    except SyntaxError:return code,0
+    return repaired,len(calls)
+
+def current_stage_objective(objective,stage):
+    """Extract a clearly labeled stage for emphasis, retaining the whole goal."""
+    matches=list(re.finditer(r'(?:^|[.\n]\s*)(Preprocess|Analysis|Report):\s*',objective,re.I))
+    if [m.group(1).lower() for m in matches]!=['preprocess','analysis','report']:return ''
+    for i,m in enumerate(matches):
+        if m.group(1).lower()==stage:
+            end=matches[i+1].start()+1 if i+1<len(matches) else len(objective)
+            return objective[m.end():end].strip()
+    return ''
 
 # Deliberately narrow: only an explicit "read ... and save the table as ..."
 # stage request, no scientific transformations, and a small flat table.
