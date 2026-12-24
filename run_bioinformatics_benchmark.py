@@ -1,0 +1,298 @@
+"""First real-data acceptance case for GEO Researcher's general agent.
+
+Place in repository root. No engine patches, no real workspace/account changes.
+Run --self-test to test the checker, --synthetic for a live control case, or
+--input PATH to test a real GSE60450 count table with the same acceptance contract.
+"""
+import argparse
+import csv
+import gzip
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import random
+import secrets
+import shutil
+import sys
+import tempfile
+import time
+from datetime import datetime
+from uuid import uuid4
+
+FIELDS = ["sample_id", "library_size", "detected_genes", "zero_count_pct"]
+GENE_ID = "EntrezGeneID"
+ANNOTATIONS = {"Length"}
+MAX_INPUT = 32 * 1024 * 1024
+MAX_CELLS = 5_000_000
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+def read_reference(raw, compressed):
+    """Independent stdlib calculation; never imports or executes agent code."""
+    stream = gzip.GzipFile(fileobj=io.BytesIO(raw)) if compressed else io.BytesIO(raw)
+    with io.TextIOWrapper(stream, encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f, delimiter="\t")
+        header = next(reader, [])
+        check(header and len(header) == len(set(header)) and all(header), "Input header missing, duplicate or empty")
+        check(GENE_ID in header and ANNOTATIONS.issubset(header), "Input needs documented EntrezGeneID and Length columns")
+        ids = [i for i, name in enumerate(header) if name != GENE_ID and name not in ANNOTATIONS]
+        samples = [header[i] for i in ids]
+        check(0 < len(samples) <= 1000, "Invalid sample count for this benchmark")
+        totals = [0] * len(samples)
+        detected = [0] * len(samples)
+        seen = set()
+        gi = header.index(GENE_ID)
+        for row in reader:
+            check(len(row) == len(header), "Inconsistent input row width")
+            gene = row[gi]
+            check(gene.strip() and gene not in seen, "Missing or duplicate gene identifier")
+            check((len(seen)+1)*len(samples) <= MAX_CELLS, "Input exceeds benchmark validation budget")
+            seen.add(gene)
+            for j, i in enumerate(ids):
+                s = row[i].strip()
+                check(s.isascii() and s.isdigit() and len(s) <= 12, "Invalid nonnegative integer count")
+                n = int(s)
+                totals[j] += n
+                detected[j] += n > 0
+        check(seen, "No genes")
+        return len(seen), [
+            dict(sample_id=s, library_size=totals[j], detected_genes=detected[j],
+                 zero_count_pct=100*(len(seen)-detected[j])/len(seen))
+            for j, s in enumerate(samples)
+        ]
+
+def table_bytes(rows):
+    out = io.StringIO(newline="")
+    writer = csv.DictWriter(out, fieldnames=FIELDS, delimiter="\t", lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return out.getvalue().encode("utf-8")
+
+def compare(raw, reference):
+    # Exact sample IDs and integer metrics. Two-decimal rounding of percentage allowed.
+    expected = {row["sample_id"]: row for row in reference}
+    errors, observed = [], set()
+    if len(raw) > 2 * 1024 * 1024:
+        return ["QC output exceeds 2 MiB"]
+    try:
+        reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")), delimiter="\t")
+        check(reader.fieldnames == FIELDS, "Expected TSV columns in order: " + ", ".join(FIELDS))
+        for row in reader:
+            check(None not in row and all(v is not None for v in row.values()), "Malformed QC row")
+            sample = row["sample_id"]
+            if sample in observed:
+                errors.append("Duplicate sample: " + sample)
+                continue
+            observed.add(sample)
+            if sample not in expected:
+                errors.append("Unexpected sample: " + sample)
+                continue
+            for field in FIELDS[1:]:
+                try:
+                    actual = float(row[field])
+                    target = expected[sample][field]
+                    valid = math.isfinite(actual) and (abs(actual-target) <= .01000001 if field == "zero_count_pct" else actual == target)
+                    if field == "zero_count_pct":
+                        valid = valid and 0 <= actual <= 100
+                    if not valid:
+                        errors.append(f"{sample}: {field}: expected {target}, got {row[field]}")
+                except (ValueError, OverflowError):
+                    errors.append(f"{sample}: {field}: not numeric")
+            if len(errors) >= 30:
+                break
+        errors.extend("Missing sample: "+s for s in sorted(set(expected)-observed))
+    except (ValueError, UnicodeError, csv.Error) as exc:
+        errors.append(str(exc))
+    return errors[:50]
+
+def fixture(seed):
+    rng = random.Random(seed)
+    cols = ["sample-A", "sample-B", "sample-C", "sample-D"]
+    out=io.StringIO(newline="")
+    w=csv.writer(out, delimiter="\t", lineterminator="\n")
+    w.writerow([GENE_ID,"Length"]+cols)
+    for g in range(1,101):
+        w.writerow([g,rng.randrange(200,5000)]+
+                   [0 if rng.random()<p else rng.randrange(1,1000) for p in (.1,.3,.6,.9)])
+    return gzip.compress(out.getvalue().encode(), mtime=0)
+
+def self_test():
+    sample = b"EntrezGeneID\tLength\tX-1\tY_2\n1\t1000\t0\t3\n2\t1200\t5\t0\n3\t2000\t7\t0\n"
+    n, ref = read_reference(sample, False)
+    check(n == 3 and ref[0]["library_size"] == 12 and ref[0]["detected_genes"] == 2
+          and ref[1]["library_size"] == 3 and ref[1]["detected_genes"] == 1, "Reference calculation incorrect")
+    check(not compare(table_bytes(ref), ref), "Correct candidate rejected")
+    rounded = [dict(r, zero_count_pct=round(r["zero_count_pct"],2)) for r in ref]
+    check(not compare(table_bytes(rounded),ref), "Correct rounded percentage rejected")
+    for wrong in (
+        [dict(ref[0], library_size=4212),ref[1]],
+        [dict(ref[0], detected_genes=3),ref[1]],
+        [dict(ref[0], zero_count_pct=0),ref[1]],
+        [dict(ref[0], sample_id="gene1"),ref[1]],
+        [ref[0]], [ref[0],ref[0],ref[1]],
+        [dict(ref[0], zero_count_pct=float("nan")),ref[1]],
+    ):
+        check(compare(table_bytes(wrong),ref), "Wrong result accepted")
+    for bad in (sample.replace(b"\t0\t3",b"\t-1\t3"),sample.replace(b"\t0\t3",b"\t0.5\t3"),
+                sample.replace(b"\n2\t",b"\n1\t")):
+        try:read_reference(bad,False)
+        except ValueError:pass
+        else:raise AssertionError("Invalid input accepted")
+    check(read_reference(fixture(14),True)[0]==100, "Compressed fixture failed")
+    print("PASS: independent reference, valid candidate, rounded candidate, seven invalid-candidate cases, three invalid-input cases, gzip fixture.")
+
+def objective(name):
+    return (f"Agent task: Compute per-sample RNA-seq count quality control from /inputs/{name}. "
+            "This is a tab-separated table with header on the first line, EntrezGeneID gene identifiers, "
+            "Length annotation, and all other columns sample counts. Handle gzip if needed. "
+            "Preserve exact sample names; reject missing, negative or fractional counts. "
+            "Across genes, calculate each sample's library size (sum of counts), detected genes "
+            "(number of counts strictly greater than zero), and zero-count percentage "
+            "(100 times number of zero counts divided by number of genes). Exclude EntrezGeneID and Length "
+            "from sample calculations. Use the original unfiltered counts, no normalization or imputation. "
+            "Return one final TSV file named sample_qc.tsv with exact columns in this order: "
+            "sample_id, library_size, detected_genes, zero_count_pct. Each sample appears exactly once. "
+            "Save the TSV under /work in the final stage. No plots or additional analysis needed. "
+            "Use actual data and execute the code, never invent outputs.")
+
+def run(args, folder, name, raw, genes, ref):
+    from backend.services import workspace_objective
+    from backend.services.workspace_store import Store, TERMINAL
+    from backend.services.workspace_queue import Queue, cleanup
+    from backend.services.execution_state import read_state
+    from backend.services.research_bundle import safe_path
+    store = Store(folder/"isolated_workspace")
+    # Scoped invite for a fresh disposable QA store. Production user DB is never opened.
+    previous = os.environ.get("GEO_WORKSPACE_INVITE")
+    invite = secrets.token_urlsafe(24)
+    password = secrets.token_urlsafe(24)
+    try:
+        os.environ["GEO_WORKSPACE_INVITE"] = invite
+        store.register("bioqa",password,invite)
+    finally:
+        if previous is None:os.environ.pop("GEO_WORKSPACE_INVITE",None)
+        else:os.environ["GEO_WORKSPACE_INVITE"] = previous
+    owner = store.auth(store.login("bioqa",password)["token"])
+    obj = objective(name)
+    check(workspace_objective.route(obj)["kind"]=="agent",
+          "General Agent Engine upgrade not active; install it before running this case")
+    p = store.create_project(owner,"RNA-seq QC acceptance benchmark","",""+obj)
+    store.upload(owner,p["id"],name,raw)
+    job = workspace_objective.submit(store,owner,p["id"],[],args.resource,0)
+    root = store.job_dir(job)/"run"
+    details = {"job_id":job["id"],"job_directory":str(root),"input_name":name,
+               "input_sha256":hashlib.sha256(raw).hexdigest(),"genes":genes,"samples":len(ref),
+               "objective":obj,"source":"synthetic" if args.synthetic else "user-supplied real matrix",
+               "resource":args.resource}
+    # Persist the validator reference outside Docker mounts and outside agent prompts.
+    (folder/"reference.tsv").write_bytes(table_bytes(ref))
+    (folder/"job_info.json").write_text(json.dumps(details,indent=2),encoding="utf-8")
+    print("Job:",job["id"],"Genes:",genes,"Samples:",len(ref),flush=True)
+    queue=Queue(store)
+    queue.start()
+    started=time.monotonic()
+    interrupted=False
+    try:
+        last=""
+        while True:
+            current=store.job(owner,job["id"])
+            state={}
+            if (root/"state.json").is_file():
+                try:state=read_state(root)
+                except OSError:pass
+            label=current["status"]+" "+state.get("stage","")
+            if label!=last:
+                print(label,flush=True)
+                last=label
+            if current["status"] in TERMINAL:break
+            if time.monotonic()-started>=args.timeout:
+                interrupted=True
+                raise TimeoutError("Benchmark polling timeout")
+            time.sleep(1)
+        details.update(job_status=current["status"],error=current.get("error"),
+                       completed=state.get("completed"),total=state.get("total"),
+                       steps=state.get("steps",[]),agent_plan=state.get("agent_plan",[]))
+        if current["status"]!="executed_unvalidated":
+            details.update(verdict="EXECUTION_FAILED",
+                           errors=[current.get("error") or "Job did not complete"])
+            return details
+        check(state.get("completed")==state.get("total"), "Incomplete stage execution")
+        check(bool(state.get("agent_plan")), "General agent planning did not execute")
+        successes=[s for s in state.get("steps",[]) if s.get("status")=="passed_execution" and
+                   s.get("generator") in ("llm","llm_retry_same_script") and s.get("stage","").startswith("agent_")]
+        check(successes, "No successful LLM-generated stage")
+        check(any(s.get("stage")==state["agent_plan"][-1]["id"] for s in successes),
+              "Final planned stage did not execute as generated code")
+        stage=successes[-1]["stage"]
+        check("sample_qc.tsv" in [a.get("name") for a in successes[-1].get("artifacts",[])],
+              "Final stage omitted sample_qc.tsv")
+        artifact,_=safe_path(root,"previous/"+stage+"/sample_qc.tsv")
+        check(artifact.stat().st_size<=2*1024*1024, "QC output too large")
+        candidate=artifact.read_bytes()
+        (folder/"candidate.tsv").write_bytes(candidate)
+        errors=compare(candidate,ref)
+        details.update(verdict="FAIL_NUMERICAL" if errors else "PASS",
+                       errors=errors,elapsed_seconds=round(time.monotonic()-started,2))
+        return details
+    except (ValueError,TimeoutError,KeyboardInterrupt) as exc:
+        details.update(verdict="INCOMPLETE" if interrupted or isinstance(exc,KeyboardInterrupt) else "FAIL_CONTRACT",
+                       errors=[str(exc) or "Interrupted"],elapsed_seconds=round(time.monotonic()-started,2))
+        return details
+    finally:
+        # Cancellation uses the same managed job controls and only this job's Docker labels.
+        try:
+            current=store.job(owner,job["id"])
+            if current["status"] not in TERMINAL:
+                store.cancel(owner,job["id"])
+        finally:
+            queue.shutdown()
+            if store.job(owner,job["id"])["status"] not in TERMINAL:
+                try:cleanup(job["id"])
+                except Exception as e:print("Check cancellation cleanup:",e,file=sys.stderr)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    choice=p.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--input",type=Path,help="Local GSE60450_Lactation-GenewiseCounts.txt.gz, or same schema TSV")
+    choice.add_argument("--synthetic",action="store_true",help="Run live model with seeded known-count fixture")
+    choice.add_argument("--self-test",action="store_true",help="Offline reference-validator self-test")
+    p.add_argument("--seed",type=int,default=60450)
+    p.add_argument("--resource",choices=["small","standard","large"],default="standard")
+    p.add_argument("--timeout",type=int,default=1800)
+    args=p.parse_args()
+    if args.self_test:
+        self_test()
+        return 0
+    check(args.timeout>0,"Timeout must be positive")
+    if args.synthetic:
+        name="synthetic_counts.tsv.gz";raw=fixture(args.seed)
+    else:
+        check(args.input.is_file(),"Input not found: "+str(args.input))
+        check(0<args.input.stat().st_size<=MAX_INPUT,"Input exceeds the existing 32 MiB upload limit")
+        name=args.input.name;raw=args.input.read_bytes()
+    genes,reference=read_reference(raw,name.lower().endswith(".gz"))
+    folder=Path(__file__).resolve().parent/"qa_reports"/("bioqc_"+datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid4().hex[:8])
+    folder.mkdir(parents=True)
+    if not shutil.which("docker"):
+        print("Docker CLI not available. Live benchmark not run.",file=sys.stderr)
+        details={"verdict":"INCOMPLETE","errors":["Docker CLI not available"]}
+    else:
+        try:details=run(args,folder,name,raw,genes,reference)
+        except Exception as exc:
+            details={"verdict":"INCOMPLETE","errors":[type(exc).__name__+": "+str(exc)]}
+    (folder/"result.json").write_text(json.dumps(details,indent=2),encoding="utf-8")
+    print("\n"+details["verdict"])
+    for e in details.get("errors",[]):print(" - "+e)
+    print("Report:",folder/"result.json")
+    return 0 if details["verdict"]=="PASS" else 1
+
+if __name__=="__main__":
+    try:sys.exit(main())
+    except (ValueError,OSError) as e:
+        print("INCOMPLETE:",str(e),file=sys.stderr)
+        sys.exit(2)
