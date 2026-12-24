@@ -1,0 +1,16 @@
+{
+  "sequence_tools": {
+    "label": "Sequence analysis (Biopython)",
+    "python": ["biopython==1.85"],
+    "imports": ["Bio"],
+    "smoke": ["Bio"],
+    "r": []
+  },
+  "ml_extra": {
+    "label": "Machine learning (XGBoost)",
+    "python": ["xgboost==2.1.4"],
+    "imports": ["xgboost"],
+    "smoke": ["xgboost"],
+    "r": []
+  }
+}

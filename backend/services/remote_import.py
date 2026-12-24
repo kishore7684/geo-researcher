@@ -49,7 +49,7 @@ def input_name(name):
     # No archives, executables, or reviewed-design manifests.
     ws.filename(name)
     if '..' in name or not name.lower().endswith(ALLOWED):
-        raise ValueError('Use a supported processed-data filename (CSV/TSV/TXT/XLSX/H5AD/H5/MTX/SOFT, optionally gzip where applicable)')
+        raise ValueError('Use a supported processed-data filename (CSV/TSV/TXT/XLSX/H5AD/H5/MTX/SOFT/FEATHER/PARQUET, optionally gzip where applicable)')
     if name.lower().endswith(('.fastq.gz', '.fq.gz', '.tar.gz')):
         raise ValueError('Raw reads and archives are not supported by this importer')
     return name
@@ -176,6 +176,8 @@ def validate_response(response,limit):
 def check_signature(name,head):
     low=name.lower()
     if low.endswith('.gz') and not head.startswith(b'\x1f\x8b'):raise ValueError('File does not have a gzip signature')
+    if low.endswith('.parquet') and not head.startswith(b'PAR1'):raise ValueError('File does not have a Parquet signature')
+    if low.endswith('.feather') and not head.startswith((b'ARROW1',b'FEA1')):raise ValueError('File does not have a Feather signature')
     if low.endswith('.xlsx') and not head.startswith(b'PK\x03\x04'):raise ValueError('File does not have an XLSX signature')
     if low.endswith(('.h5','.h5ad')) and not head.startswith(b'\x89HDF\r\n\x1a\n'):raise ValueError('File does not have an HDF5 signature')
     if not low.endswith(('.gz','.xlsx','.h5','.h5ad')):

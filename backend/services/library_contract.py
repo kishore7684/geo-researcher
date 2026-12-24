@@ -31,12 +31,12 @@ def guidance(profiles, stage):
         if stage=='analysis':
             notes.append('sc.pp.pca(adata); sc.pp.neighbors(adata); sc.tl.leiden(adata); sc.tl.umap(adata). These mutate adata; do not assign their default returns.')
     if 'grn' in profiles:
-        notes.append('GRNBoost2: from arboreto.algo import grnboost2; analysis only; call grnboost2(expression_data=cells_by_genes_dataframe, tf_names=reviewed_tf_list) under if __name__ == "__main__". No grnboost2 module, pySCENIC or AUCell; block unsupported inference.')
+        notes.append('GRNBoost2: from arboreto.algo import grnboost2; analysis only; call grnboost2(expression_data=cells_by_genes_dataframe, tf_names=reviewed_tf_list) under if __name__ == "__main__". No grnboost2 module. pySCENIC and AUCell require separate explicitly approved profiles; otherwise block unsupported inference.')
     if stage=='preprocess':
         notes.append('Only inspect/prepare/QC and record units and orientation; no clustering, GRN or enrichment.')
     return ' '.join(notes)
 
-def check_python_api(code,stage):
+def check_python_api(code,stage,registered_imports=()):
     tree=ast.parse(code)
     aliases={}
     errors=[]
@@ -46,11 +46,11 @@ def check_python_api(code,stage):
         if isinstance(node,ast.Import):
             for a in node.names:
                 root=a.name.split('.')[0]
-                if root in BAD_IMPORTS: add(BAD_IMPORTS[root])
+                if root in BAD_IMPORTS and not (root in ('pyscenic','scenic','aucell') and root in registered_imports): add(BAD_IMPORTS[root])
                 aliases[a.asname or root]=a.name if a.asname else root
         elif isinstance(node,ast.ImportFrom) and node.module and not node.level:
             root=node.module.split('.')[0]
-            if root in BAD_IMPORTS: add(BAD_IMPORTS[root])
+            if root in BAD_IMPORTS and not (root in ('pyscenic','scenic','aucell') and root in registered_imports): add(BAD_IMPORTS[root])
             for a in node.names:
                 if node.module=='arboreto' and a.name in ('grnboost2','genie3'):
                     add('Import '+a.name+' from arboreto.algo, not arboreto.')

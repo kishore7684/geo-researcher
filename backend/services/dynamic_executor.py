@@ -12,15 +12,16 @@ from pathlib import Path
 from uuid import uuid4
 from backend.services.dataset_inspector import candidates, inspect_directory, regular, inspect_file
 from backend.services.execution_state import save, read_state, write_json, TERMINAL
-from backend.services.dynamic_llm import generate, build_prompt
+from backend.services.dynamic_llm import generate, build_prompt, generate_plan, build_agent_prompt
 from backend.services.data_explorer import explore_directory, evidence_summary, contradicted_raw_absence
 from backend.services.count_preparation import choose_count_table, preparation_code, reviewed_design
 from backend.services.verified_deseq2 import requested, contrast_for, analysis_code, REPORT
 from backend.services.input_review import MANIFEST, staged_selection
-from backend.services.dependency_manager import (DependencyManager, DependencyApprovalRequired, DependencyBuildError, validate_profiles, required_profiles, reject_install_commands, error_profile, profile_instruction)
+from backend.services.dependency_manager import (DependencyManager, DependencyApprovalRequired, DependencyBuildError, validate_profiles, required_profiles, reject_install_commands, error_profile, profile_instruction, registered_imports)
 from backend.services.matrix_inspection import requested_inspection, selected_file, script_for
 from backend.services import reviewed_single_cell as single_cell
 from backend.services import count_qc_contract as count_qc
+from backend.services import agent_runtime as agent
 from backend.services.library_contract import guidance, check_python_api
 from backend.services.stage_validation import resolve_obvious_paths, validate_code, validate_output
 from backend.services.stage_handoff import (artifact_schema, repair_missing_stdlib_imports,
@@ -90,13 +91,22 @@ def docker_execute(source, previous, script, out, log, image=None):
     try:
         proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
         def drain():
-            total=0
+            head_limit=960*1024
+            tail_limit=48*1024
+            total=0; overflow=bytearray(); dropped=False
             with log.open('wb') as f:
                 while True:
                     chunk=proc.stdout.read(8192)
                     if not chunk: break
-                    if total<1024*1024:
-                        kept=chunk[:1024*1024-total]; f.write(kept); total+=len(kept)
+                    kept=chunk[:max(0,head_limit-total)]
+                    f.write(kept);total+=len(kept)
+                    rest=chunk[len(kept):]
+                    if rest:
+                        overflow.extend(rest)
+                        if len(overflow)>tail_limit:
+                            del overflow[:-tail_limit];dropped=True
+                if dropped:f.write(b'\n[log middle omitted; final traceback retained]\n')
+                f.write(overflow)
         thread=threading.Thread(target=drain,daemon=True); thread.start()
         if not c:
             try: rc=proc.wait(timeout=600)
@@ -209,7 +219,25 @@ def worker(run,state,source,metadata,plan):
             except ValueError as e:
                 save(run,state,status='blocked',stage='explore',error=str(e));return
             save(run,state,count_qc_validation='pending')
-        count_spec=None if inspection or sc_spec or qc_spec else choose_count_table(exploration,state['objective'])
+        agent_plan=None
+        if agent.requested(state['objective']):
+            problem=''
+            save(run,state,stage='Planning',agent_plan_attempts=[])
+            for plan_attempt in (1,2):
+                control.check()
+                try:
+                    agent_plan=generate_plan(state['objective'],inventory,summary,run/f'agent_plan_attempt_{plan_attempt}.json',problem)
+                    control.check()
+                    state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'accepted'})
+                    break
+                except (ValueError,KeyError,TypeError) as e:
+                    problem=str(e)[:500]
+                    state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'retryable_error','error':problem})
+                    save(run,state)
+            if not agent_plan:
+                save(run,state,status='failed',error='Agent plan invalid after two attempts: '+problem);return
+            save(run,state,agent_plan=agent_plan,total=len(agent_plan)+1)
+        count_spec=None if inspection or sc_spec or qc_spec or agent_plan else choose_count_table(exploration,state['objective'])
         verified=not inspection and not sc_spec and requested(state['objective'])
         if verified and (inputs/MANIFEST).exists():
             try: count_spec=staged_selection(inputs,exploration)
@@ -219,8 +247,12 @@ def worker(run,state,source,metadata,plan):
         if verified and not count_spec:
             reason='Verified two-group workflow requires one unambiguous raw-labeled integer table or a reviewed count selection. Use a custom reviewed workflow for other inputs.'
             save(run,state,status='blocked',stage='analysis',error=reason); return
-        for stage,instruction in (STAGES[:1] if inspection else single_cell.STAGES if sc_spec else STAGES):
+        planned_by_id={p['id']:p for p in agent_plan or []}
+        stage_list=([(p['id'],p['task']) for p in agent_plan] if agent_plan else STAGES[:1] if inspection else single_cell.STAGES if sc_spec else STAGES)
+        for stage,instruction in stage_list:
             control.check()
+            planned=planned_by_id.get(stage)
+            phase=planned['phase'] if planned else stage
             if qc_spec:instruction=count_qc.instruction(stage,qc_spec,qc_ref)
             if count_spec and stage=='analysis':
                 design,reason=reviewed_design(inputs,count_spec)
@@ -243,16 +275,24 @@ def worker(run,state,source,metadata,plan):
             last_runtime_failure=''
             done=False
             retry_result=None
-            for attempt in (1,2,3):
+            repair=None
+            attempts=agent.MAX_ATTEMPTS if planned else 3
+            for attempt in range(1,attempts+1):
                 control.check()
                 folder=run/f'{stage}_attempt_{attempt}'; folder.mkdir()
                 scriptdir=folder/'script'; scriptdir.mkdir()
                 out=folder/'output'; out.mkdir(); out.chmod(0o777)
                 record={'stage':stage,'attempt':attempt,'status':'generating'}
+                if planned:record.update(title=planned['title'],phase=phase,expected_outputs=planned['outputs'])
                 state['steps'].append(record)
                 save(run,state,stage=stage,attempt=attempt)
-                prompt=build_prompt(stage+': '+instruction+' '+profile_instruction(state.get('dependency_profiles',[]))+' '+guidance(state.get('dependency_profiles',[]),stage),state['objective'],evidence,inventory,history,feedback,summary)
+                package_guidance=profile_instruction(state.get('dependency_profiles',[]))+' '+guidance(state.get('dependency_profiles',[]),phase)
+                if planned:
+                    prompt=build_agent_prompt(stage,planned,state['objective'],inventory,history,feedback,summary,package_guidance,repair)
+                else:
+                    prompt=build_prompt(stage+': '+instruction+' '+package_guidance,state['objective'],evidence,inventory,history,feedback,summary,repair=repair)
                 (folder/'prompt.txt').write_text(prompt,encoding='utf-8')
+                code='';result=None;needed=set()
                 try:
                     if inspection:
                         result={'action':'run','language':'python','code':script_for(inspection_file),'reason':'Trusted bounded matrix inspection; no LLM, orientation or expression units inferred.'}
@@ -276,7 +316,7 @@ def worker(run,state,source,metadata,plan):
                     control.check()
                     record['reason']=result['reason']
                     if result['action']=='block':
-                        if stage=='report' and any(step['stage']=='analysis' for step in history):
+                        if (stage=='report' and any(step['stage']=='analysis' for step in history)) or (planned and phase=='report' and history):
                             # Report is reached only after successful analysis. Retry a
                             # mistaken refusal, but never synthesize a fake report or
                             # turn a missing deliverable into a successful run.
@@ -285,7 +325,7 @@ def worker(run,state,source,metadata,plan):
                             raise ValueError('Preprocessing must generate inspection/QC code; do not block before execution. Model reason: '+result['reason'])
                         if qc_spec and stage=='analysis':
                             raise ValueError('Descriptive count QC needs only the already numerically validated prepared matrix, not biological replicates or experimental design. Generate the requested per-sample calculations. Model reason: '+result['reason'])
-                        if stage=='analysis' and (runtime_refusal(result['reason'],last_runtime_failure) or contradicted_column_absence(result['reason'],history)):
+                        if (phase=='analysis' or planned) and (runtime_refusal(result['reason'],last_runtime_failure) or contradicted_column_absence(result['reason'],history)):
                             raise ValueError('Previous error was a script execution failure, not established scientific infeasibility. Inspect actual prepared file headers and repair the code; never invent missing data. '+result['reason'])
                         if contradicted_raw_absence(result['reason'],exploration):
                             raise ValueError('Model refusal contradicts measured raw-column evidence. Reinspect data_profile.json and distinguish numerical availability from scientific design. '+result['reason'])
@@ -304,7 +344,7 @@ def worker(run,state,source,metadata,plan):
                     record.update(status='validating_code',script=str(script.relative_to(run)), code_preview=code[:6000], language=result['language'])
                     save(run,state)
                     if record['generator']!='deterministic' and result['language']=='python':
-                        check_python_api(code,stage)
+                        check_python_api(code,phase,registered_imports())
                     def installing(profiles):
                         record['status']='installing_dependencies'
                         record['dependency_profiles']=profiles
@@ -324,12 +364,21 @@ def worker(run,state,source,metadata,plan):
                     if rc:
                         last_runtime_failure=f'Script exit {rc}: {tail}'
                         missing=error_profile(tail)-dependencies.active
-                        if missing and attempt<3 and record['generator']!='deterministic':
+                        diagnostic=agent.missing_dependency(tail)
+                        if diagnostic:
+                            diagnostic['matching_profiles']=sorted(error_profile(tail))
+                            record['dependency_request']=diagnostic
+                            state['dependency_request']=diagnostic
+                        if missing and attempt<attempts and record['generator']!='deterministic':
+                            needed=missing
                             dependencies.ensure(missing,installing)
                             state['dependency_environments']=dependencies.records
                             retry_result=dict(result,code=code)
                             raise ValueError('Missing approved dependency prepared. Retrying the same generated script in the new image.')
-                        raise ValueError(f'Script exit {rc}: {tail}')
+                        extra=''
+                        if diagnostic and not diagnostic['matching_profiles']:
+                            extra=' Missing package mapping: '+diagnostic['import']+'. Try a supported equivalent only if scientifically valid, or report the needed import for administrator review.'
+                        raise ValueError(f'Script exit {rc}: {tail}'+extra)
                     outputs=artifacts(out)
                     if inspection and not any(a['name']=='matrix_inspection.json' for a in outputs):
                         raise ValueError('Missing required matrix_inspection.json')
@@ -341,16 +390,19 @@ def worker(run,state,source,metadata,plan):
                     if qc_spec:
                         record['count_qc_check']=count_qc.validate_stage(stage,out,qc_ref)
                         record['reason'] += ' Independent check: '+record['count_qc_check']
+                    if planned:agent.check_outputs(planned,out)
                     # Only successful, regular artifacts are available to downstream stages.
                     target=previous/stage
                     shutil.copytree(out,target)
                     record.update(status='passed_execution',artifacts=outputs)
                     if qc_spec and stage=='analysis':state['count_qc_validation']='passed'
                     history.append({'stage':stage,'artifacts':outputs,'log_tail':tail[-400:]})
+                    state.pop('dependency_request',None)
                     save(run,state,completed=state['completed']+1)
                     done=True; break
                 except DependencyApprovalRequired as e:
                     record.update(status='blocked',reason=str(e))
+                    record['required_dependency_profiles']=sorted(needed-dependencies.approved)
                     save(run,state,status='blocked',stage=stage,error=str(e)); return
                 except DependencyBuildError as e:
                     record.update(status='dependency_error',error=str(e))
@@ -359,7 +411,13 @@ def worker(run,state,source,metadata,plan):
                 except (ValueError,SyntaxError,KeyError,TypeError) as e:
                     control.check()
                     message=str(e)
-                    feedback=message if len(message)<=850 else message[:180]+' … '+message[-650:]
+                    cap=1800 if planned else 850
+                    feedback=message if len(message)<=cap else message[:180]+' … '+message[-(cap-200):]
+                    failed=code or (result.get('code','') if isinstance(result,dict) else '') or agent.failed_source(folder/'llm_raw.json')
+                    if failed:
+                        repair={'code':failed,'language':result.get('language','') if isinstance(result,dict) else ''}
+                        if not record.get('code_preview'):record['code_preview']=failed[:6000]
+                    record['error_category']=agent.classify_error(message)
                     if feedback=='No nonempty output files':
                         feedback += '. Save computed output explicitly to /work/inspection.json, /work/results.tsv, or another appropriate nonempty file. print(), df.head(), and plots alone do not save files.'
                     record.update(status='retryable_error',error=feedback)

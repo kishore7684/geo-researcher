@@ -2,6 +2,7 @@
 import re
 from backend.services.verified_deseq2 import PREFIX
 from backend.services.count_qc_contract import requested as count_qc_requested
+from backend.services.agent_runtime import requested as agent_requested
 
 def route(objective):
     text=objective.strip()
@@ -21,6 +22,8 @@ def route(objective):
         return {'kind':'unsupported_combination','blocked':True,'message':'The general objective cannot run this bulk method request reliably. Inspect and save a reviewed count selection, then queue a DESeq2 contrast explicitly. edgeR and GSEA are not included in that job; they require separate validated workflows and GSEA needs a suitable gene-set reference.'}
     if de or bulk_de:
         return {'kind':'review_required','blocked':True,'message':'Use Review RNA-seq counts and experimental design, save the reviewed sample mapping, and queue a reviewed DESeq2 contrast. Sample column names do not need a raw suffix. For a different assay (e.g. microarray or single-cell), specify the assay and appropriate method in the objective.'}
+    if agent_requested(text):
+        return {'kind':'agent','blocked':False,'message':'Flexible research plan and bounded self-repair. Review every generated result.'}
     # Standalone enrichment may be a legitimate custom workflow with ranked input.
     return {'kind':'general','blocked':False,'message':'General dynamic objective; review its generated code and outputs.'}
 

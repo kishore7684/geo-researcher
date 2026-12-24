@@ -2,6 +2,7 @@
 import ast
 import hashlib
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -24,6 +25,9 @@ PROFILES={
    'label':'Pathway analysis (GSEApy; local gene sets)',
    'python':['gseapy==1.1.8'],
    'imports':['gseapy'], 'smoke':['gseapy'], 'r':[]},
+ 'columnar': {
+   'label':'Columnar tables (PyArrow / Feather / Parquet)',
+   'python':['pyarrow==19.0.1'], 'imports':['pyarrow'], 'smoke':['pyarrow'], 'r':[]},
  'r_visualization': {
    'label':'R visualization (pheatmap, EnhancedVolcano)',
    'python':[], 'imports':[], 'smoke':[], 'r':['pheatmap','EnhancedVolcano']},
@@ -34,6 +38,52 @@ PROFILES={
 BASE_PY={'pandas','numpy','scipy','sklearn','matplotlib','seaborn','openpyxl'}
 BASE_R={'DESeq2','limma','edgeR','base','stats','utils','graphics','grDevices','methods','datasets','BiocManager'}
 
+# System administrator controls the file, not users or generated scripts.
+# Read once at backend startup; no model-provided URLs, options or build code.
+def load_local_profiles(path):
+    path=Path(path)
+    if not path.is_file() or path.is_symlink() or path.stat().st_size>64*1024:
+        raise ValueError('Dependency profile config must be a regular JSON file <=64 KiB.')
+    data=json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(data,dict) or len(data)>32:
+        raise ValueError('Custom dependency profiles must be a JSON object (max 32).')
+    result={}
+    imports=set(BASE_PY)|{x for p in PROFILES.values() for x in p['imports']}
+    rnames=set(BASE_R)|{x for p in PROFILES.values() for x in p['r']}
+    for key,entry in data.items():
+        if not re.fullmatch(r'[a-z][a-z0-9_]{0,47}',key) or key in PROFILES or not isinstance(entry,dict) or set(entry)!={'label','python','imports','smoke','r'}:
+            raise ValueError('Invalid or conflicting custom dependency profile: '+str(key)[:60])
+        label=entry['label']
+        if not isinstance(label,str) or not 1<=len(label.strip())<=120:
+            raise ValueError('Invalid dependency label: '+key)
+        patterns={'python':r'[A-Za-z0-9][A-Za-z0-9_.-]*(?:\[[A-Za-z0-9_,.-]+\])?==[0-9][A-Za-z0-9_.+!-]*',
+                  'imports':r'[A-Za-z_][A-Za-z0-9_]*',
+                  'smoke':r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*',
+                  'r':r'[A-Za-z][A-Za-z0-9.]*'}
+        for field,pattern in patterns.items():
+            values=entry[field]
+            if not isinstance(values,list) or len(values)>24 or any(not isinstance(x,str) or len(x)>160 or not re.fullmatch(pattern,x) for x in values) or len(set(values))!=len(values):
+                raise ValueError('Invalid '+field+' in '+key+'; Python requires fixed versions, no URLs or options.')
+        if not entry['python'] and not entry['r']:
+            raise ValueError('Empty dependency recipe: '+key)
+        if entry['python'] and (not entry['imports'] or not entry['smoke']):
+            raise ValueError('Python recipe requires import mapping and smoke imports: '+key)
+        if any(x.split('.')[0] not in entry['imports'] for x in entry['smoke']):
+            raise ValueError('Smoke import must be listed in imports: '+key)
+        if imports.intersection(entry['imports']) or rnames.intersection(entry['r']):
+            raise ValueError('Ambiguous or base package mapping: '+key)
+        imports.update(entry['imports']);rnames.update(entry['r'])
+        result[key]=entry
+    return result
+
+def _load_admin_config():
+    configured=os.getenv('GEO_DEPENDENCY_PROFILES_FILE')
+    default=Path(__file__).resolve().parents[2]/'config'/'dependency_profiles.local.json'
+    if configured or default.exists():
+        PROFILES.update(load_local_profiles(Path(configured) if configured else default))
+
+_load_admin_config()
+
 class DependencyApprovalRequired(ValueError): pass
 class DependencyBuildError(RuntimeError): pass
 
@@ -41,6 +91,9 @@ def validate_profiles(values):
     if not isinstance(values,list) or any(not isinstance(x,str) or x not in PROFILES for x in values):
         raise ValueError('Unknown dependency profile; select from trusted registry.')
     return sorted(set(values))
+
+def registered_imports():
+    return {x for p in PROFILES.values() for x in p['imports']}
 
 def catalog():
     return [{'id':k,'label':v['label'],'python':v['python'],'r':v['r']} for k,v in PROFILES.items()]
@@ -69,14 +122,14 @@ def reject_install_commands(code):
         raise ValueError('Install dependencies through approved profiles before execution, not inside generated scripts.')
 
 def error_profile(tail):
-    """Best effort runtime missing-import diagnosis. Only known profile mappings."""
-    m=re.search(r'ModuleNotFoundError:\s*No module named [\'"]([A-Za-z_][A-Za-z0-9_.]*)[\'"]',tail)
-    if m:
-        return required_profiles('import '+m.group(1),'python')
-    m=re.search(r'there is no package called [‘\'"]([A-Za-z][A-Za-z0-9.]*)[’\'"]',tail)
-    if m:
-        return required_profiles('library('+m.group(1)+')','r')
-    return set()
+    from backend.services.agent_runtime import missing_dependency
+    request=missing_dependency(tail)
+    if not request:return set()
+    module=request['import']
+    code='import '+module if request['language']=='python' else 'library('+module+')'
+    # A dotted import may contain keywords; the diagnostic is data, not code.
+    try:return required_profiles(code,request['language'])
+    except SyntaxError:return set()
 
 def profile_instruction(approved):
     values=validate_profiles(approved)

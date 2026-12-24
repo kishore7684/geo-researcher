@@ -7,6 +7,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from backend.services.dataset_inspector import regular
+from backend.services.agent_runtime import MAX_ATTEMPTS
 from backend.services.single_cell_results import safe_directory
 
 MAX_BYTES=768*1024*1024
@@ -67,7 +68,7 @@ def selection(root,state,family,include_inputs,include_logs):
         for step in state.get('steps',[]):
             if step.get('status')!='passed_execution':continue
             stage=step.get('stage','');attempt=step.get('attempt')
-            if not isinstance(stage,str) or not STAGE.fullmatch(stage) or type(attempt)!=int or not 1<=attempt<=3 or stage in stages:
+            if not isinstance(stage,str) or not STAGE.fullmatch(stage) or type(attempt)!=int or not 1<=attempt<=(MAX_ATTEMPTS if stage.startswith("agent_") else 3) or stage in stages:
                 raise ValueError('Invalid successful-stage record')
             stages.add(stage)
             folder=f'{stage}_attempt_{attempt}'

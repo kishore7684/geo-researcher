@@ -6,7 +6,7 @@ import stat
 from pathlib import Path
 from itertools import islice
 
-ALLOWED = ('.xlsx', '.csv', '.tsv', '.txt', '.tab', '.soft', '.csv.gz', '.tsv.gz', '.txt.gz', '.soft.gz', '.h5ad', '.h5', '.mtx', '.mtx.gz')
+ALLOWED = ('.xlsx', '.csv', '.tsv', '.txt', '.tab', '.soft', '.csv.gz', '.tsv.gz', '.txt.gz', '.soft.gz', '.h5ad', '.h5', '.mtx', '.mtx.gz', '.feather', '.parquet')
 MAX_FILES = 12
 MAX_BYTES = 512 * 1024 * 1024
 
@@ -28,7 +28,12 @@ def clean(row):
 def inspect_file(path):
     info = {'name': path.name, 'bytes': path.stat().st_size}
     try:
-        if path.suffix.lower() in ('.h5ad','.h5'):
+        if path.suffix.lower() in ('.feather','.parquet'):
+            with path.open('rb') as f: magic=f.read(8)
+            info['format']='Columnar binary table'
+            info['note']='Inspect schema with pyarrow inside Docker. No host deserialization; header signature is not full validation.'
+            info['signature_valid']=magic.startswith(b'PAR1') if path.suffix.lower()=='.parquet' else magic.startswith((b'ARROW1',b'FEA1'))
+        elif path.suffix.lower() in ('.h5ad','.h5'):
             with path.open('rb') as f: magic=f.read(8)
             info['format']='HDF5 container' if magic==b'\x89HDF\r\n\x1a\n' else 'Unverified HDF5 signature'
             info['note']='Binary input; inspect actual assay and contents in Docker. No raw-count or sample design inferred.'

@@ -51,7 +51,7 @@ def project_page(resources):
     with st.expander('New project'):
         with st.form('project_create'):
             name=st.text_input('Project name');accession=st.text_input('GEO accession (optional)',placeholder='Leave blank for custom data',help='Enter a real GEO series ID only for a GEO study. Any supported local dataset can use an empty accession.')
-            objective=st.text_area('Research objective',help='Describe actual input format, study design, desired contrast and deliverables. Do not invent replicates.')
+            objective=st.text_area('Research objective',help='Start with Agent task: for a flexible Python/R workflow. Describe actual file formats, scientific design, desired outputs and limits. Reviewed DESeq2 contrasts still use the review wizard.')
             if st.form_submit_button('Create project'):
                 p=call('POST','/projects',json=dict(title=name,accession=accession,objective=objective));st.session_state['project_select']=p['id'];refresh()
     projects=call('GET','/projects')
@@ -87,7 +87,7 @@ def project_page(resources):
     review=review_wizard(pid,p['accession'],call) if files else None
     cfg=profile_form(resources,'submit_'+pid)
     contrast_controls(pid,review,cfg,call)
-    st.caption('General objective route: uses the saved project objective, not the reviewed-contrast selector.')
+    st.caption('General objective route uses the saved objective. Start it with Agent task: for a flexible multi-stage Python/R plan. All generated results still require review.')
     if st.button('Queue general objective',disabled=not files or route.get('blocked',False),help='Save a frozen copy of current inputs and objective, then run when the single worker is available.'):
         result=call('POST','/projects/'+pid+'/jobs',json=cfg,timeout=60);st.success('Queued '+result['id'])
 def queue_page(resources):
@@ -114,11 +114,30 @@ def queue_page(resources):
             st.session_state['project_select']=j['project']
         st.button('Open project for count review',key='open_review_'+jid,on_click=open_review_project)
 
+    if state.get('agent_plan'):
+        with st.expander('LLM execution plan',expanded=True):
+            for p in state['agent_plan']:
+                st.write(f"{p['id']} · {p['title']} ({p['phase']})")
+                st.caption(p['task']+' | Output: '+', '.join(p['outputs']))
+    if state.get('agent_plan_attempts'):
+        with st.expander('Planning attempts'):
+            st.json(state['agent_plan_attempts'])
     for step in state.get('steps',[]):
-        with st.expander(f"{step.get('stage')} · {step.get('status')}"):
-            st.write(step.get('reason',''));st.caption(step.get('error',''))
+        label=step.get('title') or step.get('stage')
+        with st.expander(f"{label} · attempt {step.get('attempt','?')} · {step.get('status')}"):
+            st.write(step.get('reason',''))
+            if step.get('error'):st.error(step['error'])
+            if step.get('error_category'):st.caption('Failure type: '+step['error_category'])
+            if step.get('dependency_request'):
+                d=step['dependency_request']
+                st.warning(f"Missing {d['language']} import: {d['import']}. {d['note']}")
+                if d.get('matching_profiles'):st.caption('Available profiles: '+', '.join(d['matching_profiles']))
+            if step.get('required_dependency_profiles'):
+                st.warning('Approve these profiles when queuing a new retry: '+', '.join(step['required_dependency_profiles']))
+            if step.get('expected_outputs'):st.caption('Required artifacts: '+', '.join(step['expected_outputs']))
             if step.get('code_preview'):st.code(step['code_preview'],language='r' if step.get('language')=='r' else 'python')
             if step.get('log_tail'):st.code(step['log_tail'],language='text')
+            if step.get('count_qc_check'):st.caption(step['count_qc_check'])
     if j['status'] in ('queued','running'):
         if st.button('Request cancellation',help='Queued jobs cancel immediately. Running Docker stages are stopped; LLM/dependency calls finish at checkpoint.'):
             call('POST','/jobs/'+jid+'/cancel',json={});refresh()
