@@ -1,6 +1,8 @@
 import json
+import gzip
 import tempfile
 import unittest
+from urllib.error import URLError, HTTPError
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,7 +10,7 @@ from backend.services import agent_runtime as agent
 from backend.services import dynamic_executor as ex
 from backend.services import dependency_manager as dep
 from backend.services import research_bundle
-from backend.services.dynamic_llm import build_prompt, build_agent_prompt, generate_plan, SYSTEM, MAX_PROMPT_BYTES
+from backend.services.dynamic_llm import build_prompt, build_agent_prompt, generate_plan, SYSTEM, MAX_PROMPT_BYTES, OllamaConnectionError
 from backend.services.execution_state import save, read_state
 from backend.services.workspace_objective import route
 from backend.services.dataset_inspector import inspect_file
@@ -39,6 +41,54 @@ class AgentTests(unittest.TestCase):
         with self.assertRaises(ValueError):agent.validate_plan({'stages':list(reversed(RAW_PLAN['stages']))})
         with self.assertRaises(ValueError):agent.validate_plan({'stages':[dict(RAW_PLAN['stages'][0],task='x'*651)]})
         with self.assertRaises(ValueError):agent.validate_plan({'stages':[RAW_PLAN['stages'][0]]*7})
+
+    def test_plan_normalizes_only_safe_work_root_aliases(self):
+        stage=dict(RAW_PLAN['stages'][0],outputs=['/work/sample_qc.tsv','./sample_qc.tsv','sample_qc.tsv','report.txt'])
+        self.assertEqual(agent.validate_plan({'stages':[stage]})[0]['outputs'],['sample_qc.tsv','report.txt'])
+        for bad in ('/work/../secret','/work/sub/x.tsv','/inputs/x.tsv','/work//x.tsv','/work/CON.txt','/work/a..b','./../x.tsv','C:\\work\\x.tsv','/work/','foo\x00.tsv'):
+            with self.subTest(bad=bad),self.assertRaisesRegex(ValueError,'Stage 1: invalid output'):
+                agent.validate_plan({'stages':[dict(stage,outputs=[bad])]})
+        with self.assertRaisesRegex(ValueError,'collide ignoring case'):
+            agent.validate_plan({'stages':[dict(stage,outputs=['/work/A.tsv','a.tsv'])]})
+
+    def test_ollama_connection_error_distinct_from_bad_plan(self):
+        for error in (URLError(ConnectionRefusedError(111,'Connection refused')),TimeoutError('timed out'),HTTPError('http://127.0.0.1:11434/api/chat',404,'Not found',None,None)):
+            with self.subTest(error=error),patch('backend.services.dynamic_llm.urlopen',side_effect=error),patch.dict('os.environ',{'LLM_BASE_URL':'http://127.0.0.1:11434/v1'}):
+                with self.assertRaises(OllamaConnectionError):
+                    generate_plan(OBJ,self.inventory,'Observed table',self.root/'raw.json')
+
+    def test_planning_connection_error_is_infrastructure_failure(self):
+        run=self.root/'run';run.mkdir()
+        state={'run_id':'test','accession':'','objective':OBJ,'status':'queued','completed':0,'total':4,'steps':[]}
+        save(run,state)
+        with patch.object(ex,'generate_plan',side_effect=OllamaConnectionError('Ollama unavailable')),patch.object(ex,'preflight',return_value='sha256:test'),patch.object(ex,'generate') as generate:
+            ex.LOCK.acquire();ex.worker(run,state,self.inputs,{},{})
+        state=read_state(run)
+        self.assertEqual(state['status'],'infrastructure_error')
+        self.assertEqual(state['agent_plan_attempts'][0]['status'],'infrastructure_error')
+        self.assertIn('Ollama unavailable',state['error'])
+        generate.assert_not_called()
+
+    def test_planning_retries_receive_specific_error_before_execution(self):
+        run=self.root/'run';run.mkdir()
+        state={'run_id':'test','accession':'','objective':OBJ,'status':'queued','completed':0,'total':4,'steps':[]}
+        save(run,state)
+        failures=[]
+        def plan(objective,inventory,summary,path,feedback):
+            failures.append(feedback)
+            if len(failures)<3:
+                return agent.validate_plan({'stages':[dict(RAW_PLAN['stages'][0],outputs=['/inputs/x.tsv'])]})
+            return agent.validate_plan({'stages':[dict(RAW_PLAN['stages'][0],outputs=['/work/data.tsv'])]})
+        def runner(inputs,previous,script,out,log):
+            (out/'data.tsv').write_text('id,value\na,2\n')
+            return 0,'ok'
+        with patch.object(ex,'generate_plan',side_effect=plan),patch.object(ex,'generate',return_value=response('print("fixture")')),patch.object(ex,'docker_execute',side_effect=runner),patch.object(ex,'preflight',return_value='sha256:test'):
+            ex.LOCK.acquire();ex.worker(run,state,self.inputs,{},{})
+        state=read_state(run)
+        self.assertEqual(state['status'],'executed_unvalidated',state.get('error'))
+        self.assertEqual(len(failures),3)
+        self.assertIn('/inputs/x.tsv',failures[1])
+        self.assertEqual(state['agent_plan'][0]['outputs'],['data.tsv'])
 
     def test_plan_ollama_native_schema(self):
         class Reply:
@@ -133,6 +183,72 @@ class AgentTests(unittest.TestCase):
         self.assertIn('fix test script',prompts[1])
         self.assertIn('/previous/agent_01/data.tsv',prompts[5])
         self.assertTrue(research_bundle.build(run,state,'dynamic',False,False))
+
+    def test_observed_reader_hints_for_gzip_and_csv(self):
+        path=self.inputs/'counts.tsv.gz'
+        with gzip.open(path,'wt',encoding='utf-8') as f:
+            f.write('Gene\tSample-A\nA\t3\n')
+        cp=self.inputs/'values.csv'
+        cp.write_text('gene,value\nA,3\n')
+        inv=[inspect_file(path),inspect_file(cp)]
+        hints=agent.input_reading_hints(inv)
+        self.assertIn("sep='\\t'",hints)
+        self.assertIn("compression='gzip'",hints)
+        self.assertIn("sep=','",hints)
+        self.assertIn('Sample-A',hints)
+        p=build_agent_prompt('agent_01',self.plan[0],OBJ,inv,[],'','summary','Approved packages')
+        self.assertIn("sep='\\t'",p)
+        self.assertIn('counts.tsv.gz',p)
+        self.assertIn("sep='\\t'",agent.plan_prompt(OBJ,inv,'summary'))
+        malformed=dict(inv[0],matrix_preview=dict(inv[0]['matrix_preview'],field_counts=[2,3]))
+        self.assertEqual(agent.input_reading_hints([malformed]),'')
+
+    def test_first_attempt_parser_abstention_can_recover(self):
+        one=self.plan[:1]
+        prompts=[]
+        def gen(prompt,raw):
+            prompts.append(prompt)
+            if len(prompts)==1:
+                return {'action':'block','language':'python','code':'','reason':'Failed to read gzipped input file due to incorrect separator in pd.read_csv. The separator argument should not contain spaces.'}
+            return response('print("corrected fixture")')
+        def runner(inputs,previous,script,out,log):
+            (out/'data.tsv').write_text('id\tvalue\na\t2\n')
+            return 0,'ok'
+        _,state=self.worker(gen,runner,one)
+        self.assertEqual(state['status'],'executed_unvalidated',state.get('error'))
+        self.assertEqual(len(prompts),2)
+        self.assertIn('incorrect separator',prompts[1])
+        self.assertIn('No failed script execution',prompts[1])
+        self.assertEqual(state['steps'][1]['error_category'],'model_abstention')
+
+    def test_refusal_after_runtime_error_preserves_source_and_evidence(self):
+        one=self.plan[:1]; prompts=[]
+        def gen(prompt,raw):
+            prompts.append(prompt)
+            if len(prompts)==2:
+                return {'action':'block','language':'python','code':'','reason':'Cannot parse file'}
+            return response('print("attempt '+str(len(prompts))+'")')
+        def runner(inputs,previous,script,out,log):
+            if len(prompts)==1:return 1,'Traceback: ParserError: inconsistent delimiter'
+            (out/'data.tsv').write_text('id\tvalue\na\t2\n')
+            return 0,'ok'
+        _,state=self.worker(gen,runner,one)
+        self.assertEqual(state['status'],'executed_unvalidated',state.get('error'))
+        self.assertIn('inconsistent delimiter',prompts[2])
+        self.assertIn('FAILED SOURCE',prompts[2])
+        self.assertIn('attempt 1',prompts[2])
+
+    def test_persistent_missing_prerequisite_does_not_execute(self):
+        one=self.plan[:1]
+        def gen(*args):
+            return {'action':'block','language':'python','code':'','reason':'Reviewed experimental design missing'}
+        def runner(*args):self.fail('Abstention must never execute an empty or invented script')
+        _,state=self.worker(gen,runner,one)
+        self.assertEqual(state['status'],'failed')
+        self.assertEqual(state['completed'],1)
+        self.assertEqual(len([s for s in state['steps'] if s['stage']=='agent_01']),agent.MAX_ATTEMPTS)
+        self.assertIn('Reviewed experimental design missing',state['error'])
+        self.assertIn('not proof that data are unsuitable',state['error'])
 
     def test_persistent_missing_output_does_not_advance(self):
         def gen(*args):return response('print("fixture")')

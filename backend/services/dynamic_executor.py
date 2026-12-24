@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 from backend.services.dataset_inspector import candidates, inspect_directory, regular, inspect_file
 from backend.services.execution_state import save, read_state, write_json, TERMINAL
-from backend.services.dynamic_llm import generate, build_prompt, generate_plan, build_agent_prompt
+from backend.services.dynamic_llm import generate, build_prompt, generate_plan, build_agent_prompt, OllamaConnectionError
 from backend.services.data_explorer import explore_directory, evidence_summary, contradicted_raw_absence
 from backend.services.count_preparation import choose_count_table, preparation_code, reviewed_design
 from backend.services.verified_deseq2 import requested, contrast_for, analysis_code, REPORT
@@ -223,19 +223,22 @@ def worker(run,state,source,metadata,plan):
         if agent.requested(state['objective']):
             problem=''
             save(run,state,stage='Planning',agent_plan_attempts=[])
-            for plan_attempt in (1,2):
+            for plan_attempt in range(1,agent.MAX_PLAN_ATTEMPTS+1):
                 control.check()
                 try:
                     agent_plan=generate_plan(state['objective'],inventory,summary,run/f'agent_plan_attempt_{plan_attempt}.json',problem)
                     control.check()
                     state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'accepted'})
                     break
+                except OllamaConnectionError as e:
+                    state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'infrastructure_error','error':str(e)})
+                    raise
                 except (ValueError,KeyError,TypeError) as e:
                     problem=str(e)[:500]
                     state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'retryable_error','error':problem})
                     save(run,state)
             if not agent_plan:
-                save(run,state,status='failed',error='Agent plan invalid after two attempts: '+problem);return
+                save(run,state,status='failed',error=f'Agent plan invalid after {agent.MAX_PLAN_ATTEMPTS} attempts: '+problem);return
             save(run,state,agent_plan=agent_plan,total=len(agent_plan)+1)
         count_spec=None if inspection or sc_spec or qc_spec or agent_plan else choose_count_table(exploration,state['objective'])
         verified=not inspection and not sc_spec and requested(state['objective'])
@@ -316,6 +319,15 @@ def worker(run,state,source,metadata,plan):
                     control.check()
                     record['reason']=result['reason']
                     if result['action']=='block':
+                        if planned:
+                            # A model-only abstention is not verified evidence that a
+                            # dataset is unsuitable. Let the bounded repair loop ask
+                            # for an actual inspection/correction or a precise missing
+                            # prerequisite. Do not run invented data or bypass review.
+                            context=agent.bounded(last_runtime_failure[-480:],480) if last_runtime_failure else 'No failed script execution establishes this claim.'
+                            raise ValueError('Model abstention: '+agent.bounded(result['reason'],450)+
+                                '. Prior execution evidence: '+context+
+                                '. Repair code or inspect actual inputs with executable code. If essential scientific prerequisites truly are missing, state the specific missing evidence and do not fabricate results.')
                         if (stage=='report' and any(step['stage']=='analysis' for step in history)) or (planned and phase=='report' and history):
                             # Report is reached only after successful analysis. Retry a
                             # mistaken refusal, but never synthesize a fake report or
@@ -407,7 +419,7 @@ def worker(run,state,source,metadata,plan):
                 except DependencyBuildError as e:
                     record.update(status='dependency_error',error=str(e))
                     save(run,state,status='infrastructure_error',stage=stage,error=str(e)); return
-                except InfrastructureError: raise
+                except (InfrastructureError,OllamaConnectionError): raise
                 except (ValueError,SyntaxError,KeyError,TypeError) as e:
                     control.check()
                     message=str(e)
@@ -417,7 +429,7 @@ def worker(run,state,source,metadata,plan):
                     if failed:
                         repair={'code':failed,'language':result.get('language','') if isinstance(result,dict) else ''}
                         if not record.get('code_preview'):record['code_preview']=failed[:6000]
-                    record['error_category']=agent.classify_error(message)
+                    record['error_category']='model_abstention' if planned and isinstance(result,dict) and result.get('action')=='block' else agent.classify_error(message)
                     if feedback=='No nonempty output files':
                         feedback += '. Save computed output explicitly to /work/inspection.json, /work/results.tsv, or another appropriate nonempty file. print(), df.head(), and plots alone do not save files.'
                     record.update(status='retryable_error',error=feedback)
@@ -435,7 +447,7 @@ def worker(run,state,source,metadata,plan):
         save(run,state,status='executed_unvalidated',stage='finished')
     except control.StopRun as e:
         save(run,state,status='cancelled' if 'Cancellation' in str(e) else 'limit_reached',error=str(e))
-    except InfrastructureError as e:
+    except (InfrastructureError,OllamaConnectionError) as e:
         save(run,state,status='infrastructure_error',error=str(e))
     except Exception as e:
         save(run,state,status='failed',error=f'{type(e).__name__}: {str(e)[:1000]}')
