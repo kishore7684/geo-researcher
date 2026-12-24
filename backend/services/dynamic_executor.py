@@ -20,6 +20,7 @@ from backend.services.input_review import MANIFEST, staged_selection
 from backend.services.dependency_manager import (DependencyManager, DependencyApprovalRequired, DependencyBuildError, validate_profiles, required_profiles, reject_install_commands, error_profile, profile_instruction)
 from backend.services.matrix_inspection import requested_inspection, selected_file, script_for
 from backend.services import reviewed_single_cell as single_cell
+from backend.services import count_qc_contract as count_qc
 from backend.services.library_contract import guidance, check_python_api
 from backend.services.stage_validation import resolve_obvious_paths, validate_code, validate_output
 from backend.services.stage_handoff import (artifact_schema, repair_missing_stdlib_imports,
@@ -200,7 +201,15 @@ def worker(run,state,source,metadata,plan):
             except ValueError as e:
                 save(run,state,status='blocked',error=str(e)); return
             save(run,state,total=len(single_cell.STAGES)+1)
-        count_spec=None if inspection or sc_spec else choose_count_table(exploration,state['objective'])
+        qc_spec=qc_ref=None
+        if count_qc.requested(state['objective']):
+            try:
+                qc_spec=count_qc.parse(state['objective'],inventory)
+                qc_ref=count_qc.reference(inputs,qc_spec)
+            except ValueError as e:
+                save(run,state,status='blocked',stage='explore',error=str(e));return
+            save(run,state,count_qc_validation='pending')
+        count_spec=None if inspection or sc_spec or qc_spec else choose_count_table(exploration,state['objective'])
         verified=not inspection and not sc_spec and requested(state['objective'])
         if verified and (inputs/MANIFEST).exists():
             try: count_spec=staged_selection(inputs,exploration)
@@ -212,6 +221,7 @@ def worker(run,state,source,metadata,plan):
             save(run,state,status='blocked',stage='analysis',error=reason); return
         for stage,instruction in (STAGES[:1] if inspection else single_cell.STAGES if sc_spec else STAGES):
             control.check()
+            if qc_spec:instruction=count_qc.instruction(stage,qc_spec,qc_ref)
             if count_spec and stage=='analysis':
                 design,reason=reviewed_design(inputs,count_spec)
                 if reason:
@@ -273,6 +283,8 @@ def worker(run,state,source,metadata,plan):
                             raise ValueError('Reporting must read actual completed analysis artifacts and save the requested report. No new inference is required; report available results and limitations. Model reason: '+result['reason'])
                         if stage=='preprocess':
                             raise ValueError('Preprocessing must generate inspection/QC code; do not block before execution. Model reason: '+result['reason'])
+                        if qc_spec and stage=='analysis':
+                            raise ValueError('Descriptive count QC needs only the already numerically validated prepared matrix, not biological replicates or experimental design. Generate the requested per-sample calculations. Model reason: '+result['reason'])
                         if stage=='analysis' and (runtime_refusal(result['reason'],last_runtime_failure) or contradicted_column_absence(result['reason'],history)):
                             raise ValueError('Previous error was a script execution failure, not established scientific infeasibility. Inspect actual prepared file headers and repair the code; never invent missing data. '+result['reason'])
                         if contradicted_raw_absence(result['reason'],exploration):
@@ -326,10 +338,14 @@ def worker(run,state,source,metadata,plan):
                     validate_output(out,stage,bool(count_spec))
                     if stage=='preprocess' and not (inspection or sc_spec or count_spec):
                         validate_passthrough(state['objective'],inputs,out)
+                    if qc_spec:
+                        record['count_qc_check']=count_qc.validate_stage(stage,out,qc_ref)
+                        record['reason'] += ' Independent check: '+record['count_qc_check']
                     # Only successful, regular artifacts are available to downstream stages.
                     target=previous/stage
                     shutil.copytree(out,target)
                     record.update(status='passed_execution',artifacts=outputs)
+                    if qc_spec and stage=='analysis':state['count_qc_validation']='passed'
                     history.append({'stage':stage,'artifacts':outputs,'log_tail':tail[-400:]})
                     save(run,state,completed=state['completed']+1)
                     done=True; break
@@ -350,6 +366,7 @@ def worker(run,state,source,metadata,plan):
                     save(run,state)
                     if (verified or inspection or sc_spec) and record.get('generator')=='deterministic': break
             if not done:
+                if qc_spec and state.get('count_qc_validation')!='passed':state['count_qc_validation']='not_completed'
                 save(run,state,status='failed',error=f'{stage} failed after {attempt} attempt(s) (model/execution failure, not proof that data are unsuitable): {feedback}'); return
         control.check()
         if verified:

@@ -1,9 +1,12 @@
 """Admission routing for bulk and ambiguous differential-expression objectives."""
 import re
 from backend.services.verified_deseq2 import PREFIX
+from backend.services.count_qc_contract import requested as count_qc_requested
 
 def route(objective):
     text=objective.strip()
+    if count_qc_requested(text):
+        return {'kind':'validated_count_qc','blocked':False,'message':'Explicit descriptive count QC with independent arithmetic audit.'}
     # The engine recognizes the exact trusted prefix. Do not interpret a vague contrast.
     if text.startswith(PREFIX):
         return {'kind':'verified_deseq2','blocked':False,'message':'Explicit reviewed DESeq2 contrast.'}
