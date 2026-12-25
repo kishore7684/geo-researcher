@@ -368,6 +368,76 @@ class AgentTests(unittest.TestCase):
         self.assertTrue((run/'previous'/'agent_01'/'sample_qc.tsv').is_file())
         self.assertTrue(research_bundle.build(run,state,'dynamic',False,False))
 
+    def test_independent_numerical_failure_retries_same_stage_without_reference_leak(self):
+        import run_bioinformatics_benchmark as benchmark
+        raw=benchmark.fixture(17)
+        _,ref=benchmark.read_reference(raw,True)
+        (self.inputs/'synthetic_counts.tsv.gz').write_bytes(raw)
+        objective=benchmark.objective('synthetic_counts.tsv.gz',ref)
+        run=self.root/'numeric';run.mkdir()
+        state={'run_id':'test','accession':'','objective':objective,'status':'queued','completed':0,'total':4,'steps':[]}
+        save(run,state);prompts=[];checks=[]
+        wrong=[dict(row,zero_count_pct=row['zero_count_pct']*25) for row in ref]
+        validator=benchmark.reference_validator(ref,checks,self.root/'audit.json')
+        def gen(prompt,unused):
+            prompts.append(prompt)
+            return response('print("attempt '+str(len(prompts))+'")')
+        def runner(inputs,previous,script,out,log):
+            (out/'sample_qc.tsv').write_bytes(benchmark.table_bytes(wrong if len(prompts)==1 else ref))
+            return 0,'ok'
+        with patch.object(ex,'generate_plan') as planner,patch.object(ex,'generate',side_effect=gen),patch.object(ex,'docker_execute',side_effect=runner),patch.object(ex,'preflight',return_value='sha256:test'):
+            ex.LOCK.acquire();ex.worker(run,state,self.inputs,{},{},final_validator=validator)
+            planner.assert_not_called()
+        state=read_state(run)
+        self.assertEqual(state['status'],'executed_unvalidated',state.get('error'))
+        self.assertEqual([c['passed'] for c in checks],[False,True])
+        attempts=[s for s in state['steps'] if s['stage']=='agent_01']
+        self.assertEqual([s['independent_validation'] for s in attempts],['failed','passed'])
+        self.assertEqual(attempts[0]['error_category'],'independent_validation')
+        self.assertIn('number of original gene rows',prompts[1])
+        self.assertIn('FAILED SOURCE',prompts[1])
+        for error in checks[0]['errors']:
+            self.assertNotIn(error,prompts[1])
+        self.assertEqual(json.loads((self.root/'audit.json').read_text()),checks)
+        self.assertEqual((run/'previous'/'agent_01'/'sample_qc.tsv').read_bytes(),benchmark.table_bytes(ref))
+
+    def test_independent_validator_never_accepts_persistent_wrong_result(self):
+        from backend.services.agent_runtime import ValidationMismatch
+        contract={'mode':'single_script','files':[{'name':'summary.tsv'}]}
+        objective=OBJ+'\nOutput contract: '+json.dumps(contract)
+        run=self.root/'invalid';run.mkdir()
+        state={'run_id':'test','accession':'','objective':objective,'status':'queued','completed':0,'total':4,'steps':[]}
+        save(run,state)
+        def runner(inputs,previous,script,out,log):
+            (out/'summary.tsv').write_text('id\tmetric\na\t123\n')
+            return 0,'ok'
+        with patch.object(ex,'generate',return_value=response('print("fixture")')),patch.object(ex,'docker_execute',side_effect=runner),patch.object(ex,'preflight',return_value='sha256:test'):
+            def reject(out):raise ValidationMismatch('Independent metric check failed.')
+            ex.LOCK.acquire();ex.worker(run,state,self.inputs,{},{},final_validator=reject)
+        state=read_state(run)
+        self.assertEqual(state['status'],'failed')
+        self.assertEqual(state['completed'],1)
+        self.assertEqual(len([s for s in state['steps'] if s.get('independent_validation')=='failed']),agent.MAX_ATTEMPTS)
+        self.assertFalse((run/'previous'/'agent_01').exists())
+
+    def test_independent_validator_infrastructure_error_does_not_retry(self):
+        contract={'mode':'single_script','files':[{'name':'summary.tsv'}]}
+        objective=OBJ+'\nOutput contract: '+json.dumps(contract)
+        run=self.root/'validator_error';run.mkdir()
+        state={'run_id':'test','accession':'','objective':objective,'status':'queued','completed':0,'total':4,'steps':[]}
+        save(run,state)
+        def runner(inputs,previous,script,out,log):
+            (out/'summary.tsv').write_text('id\tmetric\na\t123\n')
+            return 0,'ok'
+        def unavailable(out):raise OSError('private validator error')
+        with patch.object(ex,'generate',return_value=response('print("fixture")')) as gen,patch.object(ex,'docker_execute',side_effect=runner),patch.object(ex,'preflight',return_value='sha256:test'):
+            ex.LOCK.acquire();ex.worker(run,state,self.inputs,{},{},final_validator=unavailable)
+        state=read_state(run)
+        self.assertEqual(state['status'],'infrastructure_error')
+        self.assertEqual(gen.call_count,1)
+        self.assertNotIn('private validator error',state['error'])
+        self.assertFalse((run/'previous'/'agent_01').exists())
+
     def test_qwen_thinking_setting(self):
         class Reply:
             def __enter__(self):return self

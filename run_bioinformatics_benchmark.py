@@ -1,6 +1,6 @@
 """First real-data acceptance case for GEO Researcher's general agent.
 
-Place in repository root. No engine patches, no real workspace/account changes.
+Place in repository root. Uses a disposable workspace and trusted validation hook.
 Run --self-test to test the checker, --synthetic for a live control case, or
 --input PATH to test a real GSE60450 count table with the same acceptance contract.
 """
@@ -110,6 +110,33 @@ def compare(raw, reference):
         errors.append(str(exc))
     return errors[:50]
 
+def validation_feedback(errors):
+    """Only metric identities and public definitions enter model context.
+    Never interpolate numerical reference values or arbitrary output cells."""
+    hints = {
+        "library_size": "Sum each sample column across every original gene row.",
+        "detected_genes": "Count strictly positive counts down each sample column.",
+        "zero_count_pct": "Divide each sample's zero-count total by the number of original gene rows, not the number of sample columns. For a genes-by-samples matrix X, use 100 * (X == 0).mean(axis=0). Percentage must be in [0,100]; no clipping.",
+    }
+    failed = [field for field in FIELDS[1:] if any(f": {field}:" in e for e in errors)]
+    return ("Independent numerical validator rejected the computed artifact. "
+            + " ".join(field + ": " + hints[field] for field in failed)
+            + (" Check exact header and sample IDs as well." if not failed else "")
+            + " Recompute from the original input; do not hardcode values or modify the validator.")
+
+def reference_validator(reference, checks, audit_path):
+    """Host-only independent acceptance. Keep the detailed audit outside mounts."""
+    from backend.services.agent_runtime import ValidationMismatch
+    def validate(out):
+        artifact=Path(out)/"sample_qc.tsv"
+        errors=(["QC output exceeds 2 MiB"] if artifact.stat().st_size>2*1024*1024
+                else compare(artifact.read_bytes(),reference))
+        checks.append({"check":len(checks)+1,"passed":not errors,"errors":errors})
+        audit_path.write_text(json.dumps(checks,indent=2),encoding="utf-8")
+        if errors:
+            raise ValidationMismatch(validation_feedback(errors))
+    return validate
+
 def fixture(seed):
     rng = random.Random(seed)
     cols = ["sample-A", "sample-B", "sample-C", "sample-D"]
@@ -154,7 +181,7 @@ def objective(name, reference=None):
             "Each sample is an input column, each gene is an input row. Aggregate down each sample column, not across a gene row. "
             "Across genes, calculate each sample's library size (sum of counts), detected genes "
             "(number of counts strictly greater than zero), and zero-count percentage "
-            "(100 times number of zero counts divided by number of genes). Exclude EntrezGeneID and Length "
+            "(100 times the fraction of zero counts in each sample column, denominator = number of original gene rows, not the number of samples). Exclude EntrezGeneID and Length "
             "from sample calculations. Use the original unfiltered counts, no normalization or imputation. "
             "Return one final TSV file named sample_qc.tsv with exact columns in this order: "
             "sample_id, library_size, detected_genes, zero_count_pct. Each sample appears exactly once. "
@@ -210,7 +237,9 @@ def run(args, folder, name, raw, genes, ref):
     (folder/"reference.tsv").write_bytes(table_bytes(ref))
     (folder/"job_info.json").write_text(json.dumps(details,indent=2),encoding="utf-8")
     print("Job:",job["id"],"Genes:",genes,"Samples:",len(ref),flush=True)
-    queue=Queue(store)
+    checks=[]
+    validator=reference_validator(ref,checks,folder/"numerical_checks.json")
+    queue=Queue(store,final_validators={job["id"]:validator})
     queue.start()
     started=time.monotonic()
     interrupted=False
@@ -234,20 +263,25 @@ def run(args, folder, name, raw, genes, ref):
         details.update(job_status=current["status"],error=current.get("error"),
                        completed=state.get("completed"),total=state.get("total"),
                        steps=state.get("steps",[]),agent_mode=state.get("agent_mode"),agent_plan=state.get("agent_plan",[]),
-                       agent_plan_attempts=state.get("agent_plan_attempts",[]))
+                       agent_plan_attempts=state.get("agent_plan_attempts",[]),
+                       independent_checks=checks)
         if current["status"]!="executed_unvalidated":
-            details.update(verdict="INCOMPLETE" if current["status"]=="infrastructure_error" else "EXECUTION_FAILED",
-                           errors=[current.get("error") or "Job did not complete"])
+            last_step=state.get("steps",[])[-1] if state.get("steps") else {}
+            numeric_failure=last_step.get("independent_validation")=="failed" and current["status"]=="failed"
+            details.update(verdict="FAIL_NUMERICAL" if numeric_failure else "INCOMPLETE" if current["status"]=="infrastructure_error" else "EXECUTION_FAILED",
+                           errors=checks[-1]["errors"] if numeric_failure and checks else [current.get("error") or "Job did not complete"])
             return details
         check(state.get("completed")==state.get("total"), "Incomplete stage execution")
         check(state.get("agent_mode")=="single_script" and len(state.get("agent_plan",[]))==1,
               "Atomic agent route not active; expected one executable stage")
         check(not state.get("agent_plan_attempts"), "Atomic task unexpectedly called the planner")
+        check(bool(checks) and checks[-1]["passed"], "Independent validator did not accept the final output")
         successes=[s for s in state.get("steps",[]) if s.get("status")=="passed_execution" and
                    s.get("generator") in ("llm","llm_retry_same_script") and s.get("stage","").startswith("agent_")]
         check(successes, "No successful LLM-generated stage")
         check(any(s.get("stage")==state["agent_plan"][-1]["id"] for s in successes),
               "Final planned stage did not execute as generated code")
+        check(successes[-1].get("independent_validation")=="passed", "Final stage lacks independent acceptance")
         stage=successes[-1]["stage"]
         check("sample_qc.tsv" in [a.get("name") for a in successes[-1].get("artifacts",[])],
               "Final stage omitted sample_qc.tsv")

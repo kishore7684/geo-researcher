@@ -170,7 +170,7 @@ def start(accession, objective, input_dir, metadata=None, plan=None, dependency_
     except Exception:
         ACTIVE.discard(run.name); LOCK.release(); raise
 
-def worker(run,state,source,metadata,plan):
+def worker(run,state,source,metadata,plan,*,final_validator=None):
     try:
         control.check()
         save(run,state,status='running',stage='Docker preflight')
@@ -248,6 +248,8 @@ def worker(run,state,source,metadata,plan):
                 if not agent_plan:
                     save(run,state,status='failed',error=f'Agent plan invalid after {agent.MAX_PLAN_ATTEMPTS} attempts: '+problem);return
             save(run,state,agent_plan=agent_plan,total=len(agent_plan)+1)
+        if final_validator is not None and not agent_plan:
+            raise ValueError('Independent final validator requires an agent task.')
         count_spec=None if inspection or sc_spec or qc_spec or agent_plan else choose_count_table(exploration,state['objective'])
         verified=not inspection and not sc_spec and requested(state['objective'])
         if verified and (inputs/MANIFEST).exists():
@@ -413,6 +415,19 @@ def worker(run,state,source,metadata,plan):
                     if planned:
                         agent.check_outputs(planned,out)
                         agent.check_final_contract(planned.get('output_contract'),out)
+                        if final_validator is not None and stage==agent_plan[-1]['id']:
+                            # Trusted server-side acceptance hook, never selected
+                            # or supplied by generated code, files or an API client.
+                            control.check()
+                            try:
+                                final_validator(out)
+                            except agent.ValidationMismatch:
+                                record['independent_validation']='failed'
+                                raise
+                            except Exception as exc:
+                                raise InfrastructureError('Independent validator failed to run: '+type(exc).__name__) from exc
+                            control.check()
+                            record['independent_validation']='passed'
                     # Only successful, regular artifacts are available to downstream stages.
                     target=previous/stage
                     shutil.copytree(out,target)
@@ -439,7 +454,7 @@ def worker(run,state,source,metadata,plan):
                     if failed:
                         repair={'code':failed,'language':result.get('language','') if isinstance(result,dict) else ''}
                         if not record.get('code_preview'):record['code_preview']=failed[:6000]
-                    record['error_category']='model_abstention' if planned and isinstance(result,dict) and result.get('action')=='block' else agent.classify_error(message)
+                    record['error_category']='independent_validation' if isinstance(e,agent.ValidationMismatch) else 'model_abstention' if planned and isinstance(result,dict) and result.get('action')=='block' else agent.classify_error(message)
                     if feedback=='No nonempty output files':
                         feedback += '. Save computed output explicitly to /work/inspection.json, /work/results.tsv, or another appropriate nonempty file. print(), df.head(), and plots alone do not save files.'
                     record.update(status='retryable_error',error=feedback)

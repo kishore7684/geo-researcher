@@ -72,6 +72,24 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.s.job(self.a,j['id'])['status'],'executed_unvalidated')
         self.assertIsNone(rc.current());self.assertFalse(ex.LOCK.locked())
         self.assertGreaterEqual(self.s.usage(self.a)['estimated_cost'],0)
+    def test_trusted_validator_scoped_to_registered_job(self):
+        first=self.submit();second=self.submit()
+        def validator(out):pass
+        q=wq.Queue(self.s,final_validators={first['id']:validator})
+        seen=[]
+        def fake_worker(root,state,source,metadata,plan,**kwargs):
+            seen.append(kwargs)
+            save(root,state,status='executed_unvalidated')
+            ex.ACTIVE.discard(root.name);ex.LOCK.release()
+        with patch.object(ex,'worker',side_effect=fake_worker):
+            for _ in range(2):
+                self.assertTrue(ex.LOCK.acquire(blocking=False))
+                q.run(self.s.claim())
+        self.assertEqual(seen,[{'final_validator':validator},{}])
+        self.assertEqual(q.final_validators,{})
+        for j in (first,second):
+            self.assertEqual(self.s.job(self.a,j['id'])['status'],'executed_unvalidated')
+
     def test_cancellation_checkpoint(self):
         j=self.submit();j=self.s.claim();ctrl=wq.Control(self.s,j,threading.Event())
         rc.set_control(ctrl)

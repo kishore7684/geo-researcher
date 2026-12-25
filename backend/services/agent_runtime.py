@@ -23,6 +23,14 @@ PLAN_SCHEMA={'type':'object','additionalProperties':False,'required':['stages'],
  'task':{'type':'string'},'outputs':{'type':'array','minItems':1,'maxItems':6,'items':{'type':'string','description':'One bare output filename such as results.tsv, not a path.'}}}}}}}
 PLAN_SYSTEM="""You plan executable scientific or general Python/R data work, not code. Return exactly the JSON schema. Choose 1 to 6 short stages; use only necessary stages. Each stage has a specific task, phase (preprocess, analysis, report), and 1 to 6 distinct bare output filenames. In outputs write ["results.tsv"], NOT ["/work/results.tsv"], ["outputs/results.tsv"], or descriptions. The scripts will write these files under /work. Keep stages small enough to generate one complete script. Previous stages will be exposed read-only as /previous/agent_01, /previous/agent_02, etc. Inspect real input first if format is uncertain. Never assume biological labels, count units, sample independence, or invent data. No network, direct package installation, or shell in generated analysis. A plan is not evidence of scientific validity. Return JSON only."""
 
+class ValidationMismatch(ValueError):
+    """Trusted artifact validator detected an incorrect result.
+
+    Message is a bounded repair hint, not the hidden reference values.
+    Only server-side validators may raise this for numerical acceptance.
+    """
+
+
 def requested(objective):
     return objective.strip().casefold().startswith(PREFIX.casefold())
 

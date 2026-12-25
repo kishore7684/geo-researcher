@@ -52,7 +52,10 @@ def cleanup(job_id):
         if r.returncode:raise RuntimeError('Failed to remove interrupted container')
 
 class Queue:
-    def __init__(self,store):
+    def __init__(self,store,*,final_validators=None):
+        # Server-supplied callables apply only to explicitly registered jobs.
+        # No persisted job or public endpoint can supply executable validators.
+        self.final_validators=dict(final_validators or {})
         self.store=store;self.stop=threading.Event();self.thread=None;self.health='not started'
         self.guard=ProcessLock(store.root/'worker.lock')
     def start(self):
@@ -99,7 +102,11 @@ class Queue:
             save(r,state)
             run_control.set_control(Control(self.store,j,self.stop))
             ex.ACTIVE.add(j['id']);delegated=True
-            ex.worker(r,state,source,{'accession':j['accession']},{})
+            validator=self.final_validators.pop(j['id'],None)
+            if validator is None:
+                ex.worker(r,state,source,{'accession':j['accession']},{})
+            else:
+                ex.worker(r,state,source,{'accession':j['accession']},{},final_validator=validator)
             state=read_state(r)
             status=state['status']
             if status not in TERMINAL:status='interrupted'
