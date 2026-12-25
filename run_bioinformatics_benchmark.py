@@ -214,6 +214,8 @@ def run(args, folder, name, raw, genes, ref, case=None):
     if task=="differential":
         # The independent oracle must complete before making a paid API call.
         case.write_reference(folder/"reference",ref)
+    elif task=="singlecell":
+        case.write_reference(folder/"reference",ref,raw)
     store = Store(folder/"isolated_workspace")
     # Scoped invite for a fresh disposable QA store. Production user DB is never opened.
     previous = os.environ.get("GEO_WORKSPACE_INVITE")
@@ -246,7 +248,7 @@ def run(args, folder, name, raw, genes, ref, case=None):
         store.upload(owner,p["id"],case.META,case.metadata_bytes(ref))
         job=case.submit(store,owner,p["id"],args.resource,ref)
     else:
-        job = workspace_objective.submit(store,owner,p["id"],[],args.resource,0)
+        job = workspace_objective.submit(store,owner,p["id"],getattr(case,"PROFILES",[]),args.resource,0)
     root = store.job_dir(job)/"run"
     details = {"job_id":job["id"],"job_directory":str(root),"input_name":name,
                "input_sha256":hashlib.sha256(raw).hexdigest(),"genes":genes,"samples":sample_count,
@@ -258,6 +260,9 @@ def run(args, folder, name, raw, genes, ref, case=None):
         details.update(input_samples=ref.input_samples,selected_samples=ref.samples,
                        control=ref.control,treatment=ref.treatment,retained_genes=len(ref.genes),
                        reference_image_id=ref.image_id)
+    elif task=="singlecell":
+        details.update(retained_cells=len(ref.cells),retained_genes=len(ref.genes),
+                       reference_image_id=ref.image_id,dependency_profiles=case.PROFILES,provenance=ref.provenance)
     elif case:
         case.write_reference(folder/"reference",ref)
         if task=="enrichment":
@@ -315,7 +320,7 @@ def run(args, folder, name, raw, genes, ref, case=None):
         check(any(s.get("stage")==state["agent_plan"][-1]["id"] for s in successes),
               "Final planned stage did not execute as generated code")
         check(successes[-1].get("independent_validation")=="passed", "Final stage lacks independent acceptance")
-        if task=="differential":case.verify_execution(ref,successes[-1])
+        if task in ("differential","singlecell"):case.verify_execution(ref,successes[-1])
         stage=successes[-1]["stage"]
         names={a.get("name") for a in successes[-1].get("artifacts",[])}
         check(set(output_names).issubset(names), "Final stage omitted required benchmark artifacts")
@@ -323,7 +328,7 @@ def run(args, folder, name, raw, genes, ref, case=None):
             target=folder/"candidate";target.mkdir()
             for filename in output_names:
                 artifact,_=safe_path(root,"previous/"+stage+"/"+filename)
-                check(artifact.stat().st_size<=case.MAX_OUTPUT,"Expression output too large")
+                check(artifact.stat().st_size<=case.MAX_OUTPUT,"Benchmark output too large")
                 shutil.copyfile(artifact,target/filename)
             errors=case.compare_folder(target,ref)
         else:
@@ -358,9 +363,10 @@ def main():
     choice.add_argument("--latest-real-de",action="store_true",help="Use latest real GSE60450 PASS for enrichment")
     choice.add_argument("--synthetic",action="store_true",help="Run live model with seeded known-count fixture")
     choice.add_argument("--self-test",action="store_true",help="Offline reference-validator self-test")
-    p.add_argument("--task",choices=["qc","expression","differential","enrichment"],default="qc",help="Acceptance case (default: count QC)")
+    p.add_argument("--task",choices=["qc","expression","differential","enrichment","singlecell"],default="qc",help="Acceptance case (default: count QC)")
     p.add_argument("--reviewed-gse60450",action="store_true",
                    help="Confirm documented GSE60450 luminal stage/replicate mapping for differential QA")
+    p.add_argument("--reviewed-gse67602",action="store_true",help="Confirm the supplied GSE67602 matrix has reviewed count units and genes-by-cells orientation")
     p.add_argument("--gene2go",type=Path,help="Local NCBI gene2go.gz for mouse GO enrichment QA")
     p.add_argument("--gmt",type=Path,action="append",default=[],help="Local authorized Entrez GMT, repeat for multiple collections")
     p.add_argument("--seed",type=int,default=60450)
@@ -379,6 +385,12 @@ def main():
             from qa import differential_benchmark as case
         except ImportError as exc:
             p.error("Differential QA requires NumPy in the host venv: "+str(exc))
+    elif args.task=="singlecell":
+        try:
+            from qa import singlecell_benchmark as case
+            from PIL import Image
+        except ImportError as exc:
+            p.error("Single-cell QA requires NumPy and Pillow in the host venv: "+str(exc))
     elif args.task=="enrichment":
         from qa import enrichment_benchmark as case
     check(not args.latest_real_de or args.task=="enrichment","--latest-real-de requires --task enrichment")
@@ -399,6 +411,11 @@ def main():
             raw,sets,prov=case.real_inputs(path,args.gene2go,args.gmt,args.seed)
         reference=case.build_reference(raw,sets,args.seed,prov)
         genes=len(reference.genes)
+    elif args.task=="singlecell":
+        name=case.NAME
+        check(args.synthetic or args.reviewed_gse67602,"Real single-cell QA requires --reviewed-gse67602 after reviewing matrix units and axes.")
+        raw,prov=case.fixture(args.seed) if args.synthetic else case.real_subset(args.input,args.seed)
+        genes,reference=case.read_reference(raw,True,prov)
     elif args.synthetic:
         if args.task=="differential":name=case.SYNTHETIC_NAME;raw=case.fixture(args.seed)
         else:name="synthetic_counts.tsv.gz";raw=fixture(args.seed)
@@ -410,9 +427,9 @@ def main():
         check(args.synthetic or args.reviewed_gse60450,
               "Real differential QA requires --reviewed-gse60450 after reviewing the documented four-sample selection.")
         genes,reference=case.read_reference(raw,name.lower().endswith(".gz"),synthetic=args.synthetic,name=name)
-    elif args.task!="enrichment":
+    elif args.task not in ("enrichment","singlecell"):
         genes,reference=(case.read_reference if case else read_reference)(raw,name.lower().endswith(".gz"))
-    prefix={"qc":"bioqc_","expression":"bioexpression_","differential":"biode_","enrichment":"bioenrichment_"}[args.task]
+    prefix={"qc":"bioqc_","expression":"bioexpression_","differential":"biode_","enrichment":"bioenrichment_","singlecell":"biosinglecell_"}[args.task]
     folder=Path(__file__).resolve().parent/"qa_reports"/(prefix+datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid4().hex[:8])
     folder.mkdir(parents=True)
     if not shutil.which("docker"):
