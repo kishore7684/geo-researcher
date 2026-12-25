@@ -210,6 +210,10 @@ def run(args, folder, name, raw, genes, ref, case=None):
     from backend.services.workspace_queue import Queue, cleanup
     from backend.services.execution_state import read_state
     from backend.services.research_bundle import safe_path
+    task=getattr(case,"TASK","expression") if case else "qc"
+    if task=="differential":
+        # The independent oracle must complete before making a paid API call.
+        case.write_reference(folder/"reference",ref)
     store = Store(folder/"isolated_workspace")
     # Scoped invite for a fresh disposable QA store. Production user DB is never opened.
     previous = os.environ.get("GEO_WORKSPACE_INVITE")
@@ -225,19 +229,33 @@ def run(args, folder, name, raw, genes, ref, case=None):
     obj = case.objective(name,ref) if case else objective(name,ref)
     sample_count=len(ref.samples) if case else len(ref)
     output_names=case.OUTPUTS if case else ("sample_qc.tsv",)
-    check(workspace_objective.route(obj)["kind"]=="agent",
-          "General Agent Engine upgrade not active; install it before running this case")
+    if task!="differential":
+        check(workspace_objective.route(obj)["kind"]=="agent",
+              "General Agent Engine upgrade not active; install it before running this case")
+    else:
+        # This is an isolated QA-only reviewed fixture. The public admission
+        # route for unreviewed differential-expression requests remains blocked.
+        from backend.services import agent_runtime
+        check(agent_runtime.requested(obj),"General Agent Engine upgrade not active")
     p = store.create_project(owner,case.TITLE if case else "RNA-seq QC acceptance benchmark","",obj)
     store.upload(owner,p["id"],name,raw)
-    job = workspace_objective.submit(store,owner,p["id"],[],args.resource,0)
+    if task=="differential":
+        store.upload(owner,p["id"],case.META,case.metadata_bytes(ref))
+        job=case.submit(store,owner,p["id"],args.resource,ref)
+    else:
+        job = workspace_objective.submit(store,owner,p["id"],[],args.resource,0)
     root = store.job_dir(job)/"run"
     details = {"job_id":job["id"],"job_directory":str(root),"input_name":name,
                "input_sha256":hashlib.sha256(raw).hexdigest(),"genes":genes,"samples":sample_count,
-               "benchmark":"expression" if case else "qc",
+               "benchmark":task,
                "objective":obj,"source":"synthetic" if args.synthetic else "user-supplied real matrix",
                "resource":args.resource}
     # Persist the validator reference outside Docker mounts and outside agent prompts.
-    if case:case.write_reference(folder/"reference",ref)
+    if task=="differential":
+        details.update(input_samples=ref.input_samples,selected_samples=ref.samples,
+                       control=ref.control,treatment=ref.treatment,retained_genes=len(ref.genes),
+                       reference_image_id=ref.image_id)
+    elif case:case.write_reference(folder/"reference",ref)
     else:(folder/"reference.tsv").write_bytes(table_bytes(ref))
     (folder/"job_info.json").write_text(json.dumps(details,indent=2),encoding="utf-8")
     print("Job:",job["id"],"Genes:",genes,"Samples:",sample_count,flush=True)
@@ -286,6 +304,7 @@ def run(args, folder, name, raw, genes, ref, case=None):
         check(any(s.get("stage")==state["agent_plan"][-1]["id"] for s in successes),
               "Final planned stage did not execute as generated code")
         check(successes[-1].get("independent_validation")=="passed", "Final stage lacks independent acceptance")
+        if task=="differential":case.verify_execution(ref,successes[-1])
         stage=successes[-1]["stage"]
         names={a.get("name") for a in successes[-1].get("artifacts",[])}
         check(set(output_names).issubset(names), "Final stage omitted required benchmark artifacts")
@@ -327,7 +346,9 @@ def main():
     choice.add_argument("--input",type=Path,help="Local GSE60450_Lactation-GenewiseCounts.txt.gz, or same schema TSV")
     choice.add_argument("--synthetic",action="store_true",help="Run live model with seeded known-count fixture")
     choice.add_argument("--self-test",action="store_true",help="Offline reference-validator self-test")
-    p.add_argument("--task",choices=["qc","expression"],default="qc",help="Acceptance case (default: count QC)")
+    p.add_argument("--task",choices=["qc","expression","differential"],default="qc",help="Acceptance case (default: count QC)")
+    p.add_argument("--reviewed-gse60450",action="store_true",
+                   help="Confirm documented GSE60450 luminal stage/replicate mapping for differential QA")
     p.add_argument("--seed",type=int,default=60450)
     p.add_argument("--resource",choices=["small","standard","large"],default="standard")
     p.add_argument("--timeout",type=int,default=1800)
@@ -339,19 +360,31 @@ def main():
             from PIL import Image
         except ImportError as exc:
             p.error("Expression QA requires NumPy and Pillow in the host venv: "+str(exc))
+    elif args.task=="differential":
+        try:
+            from qa import differential_benchmark as case
+        except ImportError as exc:
+            p.error("Differential QA requires NumPy in the host venv: "+str(exc))
     if args.self_test:
         if case:case.self_test()
         else:self_test()
         return 0
     check(args.timeout>0,"Timeout must be positive")
     if args.synthetic:
-        name="synthetic_counts.tsv.gz";raw=fixture(args.seed)
+        if args.task=="differential":name=case.SYNTHETIC_NAME;raw=case.fixture(args.seed)
+        else:name="synthetic_counts.tsv.gz";raw=fixture(args.seed)
     else:
         check(args.input.is_file(),"Input not found: "+str(args.input))
         check(0<args.input.stat().st_size<=MAX_INPUT,"Input exceeds the existing 32 MiB upload limit")
         name=args.input.name;raw=args.input.read_bytes()
-    genes,reference=(case.read_reference if case else read_reference)(raw,name.lower().endswith(".gz"))
-    folder=Path(__file__).resolve().parent/"qa_reports"/(("bioexpression_" if case else "bioqc_")+datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid4().hex[:8])
+    if args.task=="differential":
+        check(args.synthetic or args.reviewed_gse60450,
+              "Real differential QA requires --reviewed-gse60450 after reviewing the documented four-sample selection.")
+        genes,reference=case.read_reference(raw,name.lower().endswith(".gz"),synthetic=args.synthetic,name=name)
+    else:
+        genes,reference=(case.read_reference if case else read_reference)(raw,name.lower().endswith(".gz"))
+    prefix={"qc":"bioqc_","expression":"bioexpression_","differential":"biode_"}[args.task]
+    folder=Path(__file__).resolve().parent/"qa_reports"/(prefix+datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid4().hex[:8])
     folder.mkdir(parents=True)
     if not shutil.which("docker"):
         print("Docker CLI not available. Live benchmark not run.",file=sys.stderr)
