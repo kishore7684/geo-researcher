@@ -1,4 +1,4 @@
-"""First real-data acceptance case for GEO Researcher's general agent.
+"""Real-data acceptance cases for GEO Researcher's general agent.
 
 Place in repository root. Uses a disposable workspace and trusted validation hook.
 Run --self-test to test the checker, --synthetic for a live control case, or
@@ -204,7 +204,7 @@ def objective(name, reference=None):
         encoded=json.dumps(contract,separators=(",",":"),ensure_ascii=False)
     return task+"\nOutput contract: "+encoded
 
-def run(args, folder, name, raw, genes, ref):
+def run(args, folder, name, raw, genes, ref, case=None):
     from backend.services import workspace_objective
     from backend.services.workspace_store import Store, TERMINAL
     from backend.services.workspace_queue import Queue, cleanup
@@ -222,23 +222,27 @@ def run(args, folder, name, raw, genes, ref):
         if previous is None:os.environ.pop("GEO_WORKSPACE_INVITE",None)
         else:os.environ["GEO_WORKSPACE_INVITE"] = previous
     owner = store.auth(store.login("bioqa",password)["token"])
-    obj = objective(name,ref)
+    obj = case.objective(name,ref) if case else objective(name,ref)
+    sample_count=len(ref.samples) if case else len(ref)
+    output_names=case.OUTPUTS if case else ("sample_qc.tsv",)
     check(workspace_objective.route(obj)["kind"]=="agent",
           "General Agent Engine upgrade not active; install it before running this case")
-    p = store.create_project(owner,"RNA-seq QC acceptance benchmark","",""+obj)
+    p = store.create_project(owner,case.TITLE if case else "RNA-seq QC acceptance benchmark","",obj)
     store.upload(owner,p["id"],name,raw)
     job = workspace_objective.submit(store,owner,p["id"],[],args.resource,0)
     root = store.job_dir(job)/"run"
     details = {"job_id":job["id"],"job_directory":str(root),"input_name":name,
-               "input_sha256":hashlib.sha256(raw).hexdigest(),"genes":genes,"samples":len(ref),
+               "input_sha256":hashlib.sha256(raw).hexdigest(),"genes":genes,"samples":sample_count,
+               "benchmark":"expression" if case else "qc",
                "objective":obj,"source":"synthetic" if args.synthetic else "user-supplied real matrix",
                "resource":args.resource}
     # Persist the validator reference outside Docker mounts and outside agent prompts.
-    (folder/"reference.tsv").write_bytes(table_bytes(ref))
+    if case:case.write_reference(folder/"reference",ref)
+    else:(folder/"reference.tsv").write_bytes(table_bytes(ref))
     (folder/"job_info.json").write_text(json.dumps(details,indent=2),encoding="utf-8")
-    print("Job:",job["id"],"Genes:",genes,"Samples:",len(ref),flush=True)
+    print("Job:",job["id"],"Genes:",genes,"Samples:",sample_count,flush=True)
     checks=[]
-    validator=reference_validator(ref,checks,folder/"numerical_checks.json")
+    validator=case.validator(ref,checks,folder/"numerical_checks.json") if case else reference_validator(ref,checks,folder/"numerical_checks.json")
     queue=Queue(store,final_validators={job["id"]:validator})
     queue.start()
     started=time.monotonic()
@@ -283,13 +287,21 @@ def run(args, folder, name, raw, genes, ref):
               "Final planned stage did not execute as generated code")
         check(successes[-1].get("independent_validation")=="passed", "Final stage lacks independent acceptance")
         stage=successes[-1]["stage"]
-        check("sample_qc.tsv" in [a.get("name") for a in successes[-1].get("artifacts",[])],
-              "Final stage omitted sample_qc.tsv")
-        artifact,_=safe_path(root,"previous/"+stage+"/sample_qc.tsv")
-        check(artifact.stat().st_size<=2*1024*1024, "QC output too large")
-        candidate=artifact.read_bytes()
-        (folder/"candidate.tsv").write_bytes(candidate)
-        errors=compare(candidate,ref)
+        names={a.get("name") for a in successes[-1].get("artifacts",[])}
+        check(set(output_names).issubset(names), "Final stage omitted required benchmark artifacts")
+        if case:
+            target=folder/"candidate";target.mkdir()
+            for filename in output_names:
+                artifact,_=safe_path(root,"previous/"+stage+"/"+filename)
+                check(artifact.stat().st_size<=case.MAX_OUTPUT,"Expression output too large")
+                shutil.copyfile(artifact,target/filename)
+            errors=case.compare_folder(target,ref)
+        else:
+            artifact,_=safe_path(root,"previous/"+stage+"/sample_qc.tsv")
+            check(artifact.stat().st_size<=2*1024*1024, "QC output too large")
+            candidate=artifact.read_bytes()
+            (folder/"candidate.tsv").write_bytes(candidate)
+            errors=compare(candidate,ref)
         details.update(verdict="FAIL_NUMERICAL" if errors else "PASS",
                        errors=errors,elapsed_seconds=round(time.monotonic()-started,2))
         return details
@@ -315,12 +327,21 @@ def main():
     choice.add_argument("--input",type=Path,help="Local GSE60450_Lactation-GenewiseCounts.txt.gz, or same schema TSV")
     choice.add_argument("--synthetic",action="store_true",help="Run live model with seeded known-count fixture")
     choice.add_argument("--self-test",action="store_true",help="Offline reference-validator self-test")
+    p.add_argument("--task",choices=["qc","expression"],default="qc",help="Acceptance case (default: count QC)")
     p.add_argument("--seed",type=int,default=60450)
     p.add_argument("--resource",choices=["small","standard","large"],default="standard")
     p.add_argument("--timeout",type=int,default=1800)
     args=p.parse_args()
+    case=None
+    if args.task=="expression":
+        try:
+            from qa import expression_benchmark as case
+            from PIL import Image
+        except ImportError as exc:
+            p.error("Expression QA requires NumPy and Pillow in the host venv: "+str(exc))
     if args.self_test:
-        self_test()
+        if case:case.self_test()
+        else:self_test()
         return 0
     check(args.timeout>0,"Timeout must be positive")
     if args.synthetic:
@@ -329,14 +350,14 @@ def main():
         check(args.input.is_file(),"Input not found: "+str(args.input))
         check(0<args.input.stat().st_size<=MAX_INPUT,"Input exceeds the existing 32 MiB upload limit")
         name=args.input.name;raw=args.input.read_bytes()
-    genes,reference=read_reference(raw,name.lower().endswith(".gz"))
-    folder=Path(__file__).resolve().parent/"qa_reports"/("bioqc_"+datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid4().hex[:8])
+    genes,reference=(case.read_reference if case else read_reference)(raw,name.lower().endswith(".gz"))
+    folder=Path(__file__).resolve().parent/"qa_reports"/(("bioexpression_" if case else "bioqc_")+datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid4().hex[:8])
     folder.mkdir(parents=True)
     if not shutil.which("docker"):
         print("Docker CLI not available. Live benchmark not run.",file=sys.stderr)
         details={"verdict":"INCOMPLETE","errors":["Docker CLI not available"]}
     else:
-        try:details=run(args,folder,name,raw,genes,reference)
+        try:details=run(args,folder,name,raw,genes,reference,case)
         except Exception as exc:
             details={"verdict":"INCOMPLETE","errors":[type(exc).__name__+": "+str(exc)]}
     (folder/"result.json").write_text(json.dumps(details,indent=2),encoding="utf-8")
