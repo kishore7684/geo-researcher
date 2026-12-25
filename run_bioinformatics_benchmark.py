@@ -214,7 +214,7 @@ def run(args, folder, name, raw, genes, ref, case=None):
     if task=="differential":
         # The independent oracle must complete before making a paid API call.
         case.write_reference(folder/"reference",ref)
-    elif task in ("singlecell","grn"):
+    elif task in ("singlecell","grn","methylation","methylation-classifier"):
         case.write_reference(folder/"reference",ref,raw)
     store = Store(folder/"isolated_workspace")
     # Scoped invite for a fresh disposable QA store. Production user DB is never opened.
@@ -241,7 +241,7 @@ def run(args, folder, name, raw, genes, ref, case=None):
         check(agent_runtime.requested(obj),"General Agent Engine upgrade not active")
     p = store.create_project(owner,case.TITLE if case else "RNA-seq QC acceptance benchmark","",obj)
     store.upload(owner,p["id"],name,raw)
-    if task in ("enrichment","grn"):
+    if task in ("enrichment","grn","methylation","methylation-classifier"):
         for extra_name,extra_raw in case.extra_inputs(ref).items():
             store.upload(owner,p["id"],extra_name,extra_raw)
     if task=="differential":
@@ -268,6 +268,13 @@ def run(args, folder, name, raw, genes, ref, case=None):
                        dependency_profiles=case.PROFILES,reference_edges=len(ref.edges),
                        planted_top_tf_accuracy=ref.truth_score,provenance=ref.provenance,
                        extra_input_sha256={k:hashlib.sha256(v).hexdigest() for k,v in case.extra_inputs(ref).items()})
+    elif task in ("methylation","methylation-classifier"):
+        details.update(reference_image_id=ref.image_id,provenance=ref.provenance,
+                       extra_input_sha256={k:hashlib.sha256(v).hexdigest() for k,v in case.extra_inputs(ref).items()})
+        if task=="methylation-classifier":
+            details.update(train_count=len(ref.train),holdout_count=len(ref.holdout),reference_metrics=ref.metrics)
+        else:
+            details.update(retained_probes=len(ref.tables["dmp_results.tsv"]))
     elif case:
         case.write_reference(folder/"reference",ref)
         if task=="enrichment":
@@ -325,7 +332,7 @@ def run(args, folder, name, raw, genes, ref, case=None):
         check(any(s.get("stage")==state["agent_plan"][-1]["id"] for s in successes),
               "Final planned stage did not execute as generated code")
         check(successes[-1].get("independent_validation")=="passed", "Final stage lacks independent acceptance")
-        if task in ("differential","singlecell","grn"):case.verify_execution(ref,successes[-1])
+        if task in ("differential","singlecell","grn","methylation","methylation-classifier"):case.verify_execution(ref,successes[-1])
         stage=successes[-1]["stage"]
         names={a.get("name") for a in successes[-1].get("artifacts",[])}
         check(set(output_names).issubset(names), "Final stage omitted required benchmark artifacts")
@@ -336,6 +343,8 @@ def run(args, folder, name, raw, genes, ref, case=None):
                 check(artifact.stat().st_size<=case.MAX_OUTPUT,"Benchmark output too large")
                 shutil.copyfile(artifact,target/filename)
             errors=case.compare_folder(target,ref)
+            if task=="methylation-classifier" and not errors:
+                details["heldout_metrics"]=case.metrics_for_candidate(target,ref)
         else:
             artifact,_=safe_path(root,"previous/"+stage+"/sample_qc.tsv")
             check(artifact.stat().st_size<=2*1024*1024, "QC output too large")
@@ -368,10 +377,11 @@ def main():
     choice.add_argument("--latest-real-de",action="store_true",help="Use latest real GSE60450 PASS for enrichment")
     choice.add_argument("--synthetic",action="store_true",help="Run live model with seeded known-count fixture")
     choice.add_argument("--self-test",action="store_true",help="Offline reference-validator self-test")
-    p.add_argument("--task",choices=["qc","expression","differential","enrichment","singlecell","grn"],default="qc",help="Acceptance case (default: count QC)")
+    p.add_argument("--task",choices=["qc","expression","differential","enrichment","singlecell","grn","methylation","methylation-classifier"],default="qc",help="Acceptance case (default: count QC)")
     p.add_argument("--reviewed-gse60450",action="store_true",
                    help="Confirm documented GSE60450 luminal stage/replicate mapping for differential QA")
     p.add_argument("--reviewed-gse67602",action="store_true",help="Confirm the supplied GSE67602 matrix has reviewed count units and genes-by-cells orientation")
+    p.add_argument("--reviewed-gse32393",action="store_true",help="Confirm reviewed GSE32393 processed beta values and GEO sample status")
     p.add_argument("--tf-list",type=Path,help="Reviewed gene IDs, one TF per line, for real GRN QA (optional)")
     p.add_argument("--gene2go",type=Path,help="Local NCBI gene2go.gz for mouse GO enrichment QA")
     p.add_argument("--gmt",type=Path,action="append",default=[],help="Local authorized Entrez GMT, repeat for multiple collections")
@@ -402,6 +412,12 @@ def main():
             from qa import grn_benchmark as case
         except ImportError as exc:
             p.error("GRN QA requires NumPy in the host venv: "+str(exc))
+    elif args.task in ("methylation","methylation-classifier"):
+        try:
+            if args.task=="methylation":from qa import methylation_benchmark as case
+            else:from qa import methylation_classifier_benchmark as case
+        except ImportError as exc:
+            p.error("Methylation QA requires NumPy in the host venv: "+str(exc))
     elif args.task=="enrichment":
         from qa import enrichment_benchmark as case
     check(not args.latest_real_de or args.task=="enrichment","--latest-real-de requires --task enrichment")
@@ -433,6 +449,11 @@ def main():
         check(args.synthetic or args.reviewed_gse67602,"Real GRN QA requires --reviewed-gse67602 after reviewing counts/axes.")
         raw,reference=case.fixture(args.seed) if args.synthetic else case.real_inputs(args.input,args.seed,args.tf_list)
         genes=len(reference.genes)
+    elif args.task in ("methylation","methylation-classifier"):
+        name=case.NAME
+        check(args.synthetic or args.reviewed_gse32393,"Real methylation QA requires --reviewed-gse32393 after reviewing beta units and GEO sample status.")
+        raw,reference=case.fixture(args.seed) if args.synthetic else case.real_inputs(args.input,args.seed)
+        genes=len(reference.genes)
     elif args.synthetic:
         if args.task=="differential":name=case.SYNTHETIC_NAME;raw=case.fixture(args.seed)
         else:name="synthetic_counts.tsv.gz";raw=fixture(args.seed)
@@ -444,9 +465,9 @@ def main():
         check(args.synthetic or args.reviewed_gse60450,
               "Real differential QA requires --reviewed-gse60450 after reviewing the documented four-sample selection.")
         genes,reference=case.read_reference(raw,name.lower().endswith(".gz"),synthetic=args.synthetic,name=name)
-    elif args.task not in ("enrichment","singlecell","grn"):
+    elif args.task not in ("enrichment","singlecell","grn","methylation","methylation-classifier"):
         genes,reference=(case.read_reference if case else read_reference)(raw,name.lower().endswith(".gz"))
-    prefix={"qc":"bioqc_","expression":"bioexpression_","differential":"biode_","enrichment":"bioenrichment_","singlecell":"biosinglecell_","grn":"biogrn_"}[args.task]
+    prefix={"qc":"bioqc_","expression":"bioexpression_","differential":"biode_","enrichment":"bioenrichment_","singlecell":"biosinglecell_","grn":"biogrn_","methylation":"biomethylation_","methylation-classifier":"biomethclf_"}[args.task]
     folder=Path(__file__).resolve().parent/"qa_reports"/(prefix+datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid4().hex[:8])
     folder.mkdir(parents=True)
     if not shutil.which("docker"):
