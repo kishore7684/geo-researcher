@@ -239,6 +239,9 @@ def run(args, folder, name, raw, genes, ref, case=None):
         check(agent_runtime.requested(obj),"General Agent Engine upgrade not active")
     p = store.create_project(owner,case.TITLE if case else "RNA-seq QC acceptance benchmark","",obj)
     store.upload(owner,p["id"],name,raw)
+    if task=="enrichment":
+        for extra_name,extra_raw in case.extra_inputs(ref).items():
+            store.upload(owner,p["id"],extra_name,extra_raw)
     if task=="differential":
         store.upload(owner,p["id"],case.META,case.metadata_bytes(ref))
         job=case.submit(store,owner,p["id"],args.resource,ref)
@@ -255,10 +258,18 @@ def run(args, folder, name, raw, genes, ref, case=None):
         details.update(input_samples=ref.input_samples,selected_samples=ref.samples,
                        control=ref.control,treatment=ref.treatment,retained_genes=len(ref.genes),
                        reference_image_id=ref.image_id)
-    elif case:case.write_reference(folder/"reference",ref)
+    elif case:
+        case.write_reference(folder/"reference",ref)
+        if task=="enrichment":
+            details.update(gene_sets=len(ref.sets),foreground_genes=len(ref.foreground),
+                           null_draws=case.NULL_DRAWS,provenance=ref.provenance,
+                           extra_input_sha256={k:hashlib.sha256(v).hexdigest() for k,v in case.extra_inputs(ref).items()})
     else:(folder/"reference.tsv").write_bytes(table_bytes(ref))
     (folder/"job_info.json").write_text(json.dumps(details,indent=2),encoding="utf-8")
-    print("Job:",job["id"],"Genes:",genes,"Samples:",sample_count,flush=True)
+    if task=="enrichment":
+        print("Job:",job["id"],"Ranked genes:",genes,"Gene sets:",len(ref.sets),flush=True)
+    else:
+        print("Job:",job["id"],"Genes:",genes,"Samples:",sample_count,flush=True)
     checks=[]
     validator=case.validator(ref,checks,folder/"numerical_checks.json") if case else reference_validator(ref,checks,folder/"numerical_checks.json")
     queue=Queue(store,final_validators={job["id"]:validator})
@@ -343,12 +354,15 @@ def run(args, folder, name, raw, genes, ref, case=None):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     choice=p.add_mutually_exclusive_group(required=True)
-    choice.add_argument("--input",type=Path,help="Local GSE60450_Lactation-GenewiseCounts.txt.gz, or same schema TSV")
+    choice.add_argument("--input",type=Path,help="Local input for selected task (count matrix or reviewed DESeq2 result for enrichment)")
+    choice.add_argument("--latest-real-de",action="store_true",help="Use latest real GSE60450 PASS for enrichment")
     choice.add_argument("--synthetic",action="store_true",help="Run live model with seeded known-count fixture")
     choice.add_argument("--self-test",action="store_true",help="Offline reference-validator self-test")
-    p.add_argument("--task",choices=["qc","expression","differential"],default="qc",help="Acceptance case (default: count QC)")
+    p.add_argument("--task",choices=["qc","expression","differential","enrichment"],default="qc",help="Acceptance case (default: count QC)")
     p.add_argument("--reviewed-gse60450",action="store_true",
                    help="Confirm documented GSE60450 luminal stage/replicate mapping for differential QA")
+    p.add_argument("--gene2go",type=Path,help="Local NCBI gene2go.gz for mouse GO enrichment QA")
+    p.add_argument("--gmt",type=Path,action="append",default=[],help="Local authorized Entrez GMT, repeat for multiple collections")
     p.add_argument("--seed",type=int,default=60450)
     p.add_argument("--resource",choices=["small","standard","large"],default="standard")
     p.add_argument("--timeout",type=int,default=1800)
@@ -365,12 +379,27 @@ def main():
             from qa import differential_benchmark as case
         except ImportError as exc:
             p.error("Differential QA requires NumPy in the host venv: "+str(exc))
+    elif args.task=="enrichment":
+        from qa import enrichment_benchmark as case
+    check(not args.latest_real_de or args.task=="enrichment","--latest-real-de requires --task enrichment")
+    check(not (args.gene2go or args.gmt) or args.task=="enrichment","Gene-set inputs require --task enrichment")
     if args.self_test:
         if case:case.self_test()
         else:self_test()
         return 0
     check(args.timeout>0,"Timeout must be positive")
-    if args.synthetic:
+    if args.task=="enrichment":
+        name=case.RANK_FILE
+        if args.synthetic:
+            check(not args.gene2go and not args.gmt,"Synthetic case uses its own gene-set fixture")
+            raw,sets,prov=case.fixture(args.seed)
+        else:
+            path=case.latest_real_de(Path(__file__).resolve().parent/"qa_reports") if args.latest_real_de else args.input
+            print("Enrichment source:",path,flush=True)
+            raw,sets,prov=case.real_inputs(path,args.gene2go,args.gmt,args.seed)
+        reference=case.build_reference(raw,sets,args.seed,prov)
+        genes=len(reference.genes)
+    elif args.synthetic:
         if args.task=="differential":name=case.SYNTHETIC_NAME;raw=case.fixture(args.seed)
         else:name="synthetic_counts.tsv.gz";raw=fixture(args.seed)
     else:
@@ -381,9 +410,9 @@ def main():
         check(args.synthetic or args.reviewed_gse60450,
               "Real differential QA requires --reviewed-gse60450 after reviewing the documented four-sample selection.")
         genes,reference=case.read_reference(raw,name.lower().endswith(".gz"),synthetic=args.synthetic,name=name)
-    else:
+    elif args.task!="enrichment":
         genes,reference=(case.read_reference if case else read_reference)(raw,name.lower().endswith(".gz"))
-    prefix={"qc":"bioqc_","expression":"bioexpression_","differential":"biode_"}[args.task]
+    prefix={"qc":"bioqc_","expression":"bioexpression_","differential":"biode_","enrichment":"bioenrichment_"}[args.task]
     folder=Path(__file__).resolve().parent/"qa_reports"/(prefix+datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid4().hex[:8])
     folder.mkdir(parents=True)
     if not shutil.which("docker"):
