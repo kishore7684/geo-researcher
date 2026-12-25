@@ -221,6 +221,7 @@ def worker(run,state,source,metadata,plan):
             save(run,state,count_qc_validation='pending')
         agent_plan=None
         if agent.requested(state['objective']):
+            output_contract=agent.parse_output_contract(state['objective'])
             problem=''
             save(run,state,stage='Planning',agent_plan_attempts=[])
             for plan_attempt in range(1,agent.MAX_PLAN_ATTEMPTS+1):
@@ -228,6 +229,7 @@ def worker(run,state,source,metadata,plan):
                 try:
                     agent_plan=generate_plan(state['objective'],inventory,summary,run/f'agent_plan_attempt_{plan_attempt}.json',problem)
                     control.check()
+                    agent_plan=agent.bind_output_contract(agent_plan,output_contract)
                     state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'accepted'})
                     break
                 except OllamaConnectionError as e:
@@ -402,7 +404,9 @@ def worker(run,state,source,metadata,plan):
                     if qc_spec:
                         record['count_qc_check']=count_qc.validate_stage(stage,out,qc_ref)
                         record['reason'] += ' Independent check: '+record['count_qc_check']
-                    if planned:agent.check_outputs(planned,out)
+                    if planned:
+                        agent.check_outputs(planned,out)
+                        agent.check_final_contract(planned.get('output_contract'),out)
                     # Only successful, regular artifacts are available to downstream stages.
                     target=previous/stage
                     shutil.copytree(out,target)

@@ -146,11 +146,12 @@ def self_test():
     check(read_reference(fixture(14),True)[0]==100, "Compressed fixture failed")
     print("PASS: independent reference, valid candidate, rounded candidate, seven invalid-candidate cases, three invalid-input cases, gzip fixture.")
 
-def objective(name):
-    return (f"Agent task: Compute per-sample RNA-seq count quality control from /inputs/{name}. "
+def objective(name, reference=None):
+    task = (f"Agent task: Compute per-sample RNA-seq count quality control from /inputs/{name}. "
             "This is a tab-separated table with header on the first line, EntrezGeneID gene identifiers, "
             "Length annotation, and all other columns sample counts. Handle gzip if needed. "
             "Preserve exact sample names; reject missing, negative or fractional counts. "
+            "Each sample is an input column, each gene is an input row. Aggregate down each sample column, not across a gene row. "
             "Across genes, calculate each sample's library size (sum of counts), detected genes "
             "(number of counts strictly greater than zero), and zero-count percentage "
             "(100 times number of zero counts divided by number of genes). Exclude EntrezGeneID and Length "
@@ -159,6 +160,22 @@ def objective(name):
             "sample_id, library_size, detected_genes, zero_count_pct. Each sample appears exactly once. "
             "Save the TSV under /work in the final stage. No plots or additional analysis needed. "
             "Use actual data and execute the code, never invent outputs.")
+
+
+    # Only structural expectations (public sample identifiers), not numeric
+    # reference values, enter the agent. Numbers remain in independent compare().
+    table={"columns":FIELDS}
+    if reference is not None:
+        table["rows"]=len(reference)
+        if len(reference)<=256:
+            table.update(key="sample_id",keys=[r["sample_id"] for r in reference])
+    contract={"files":[{"name":"sample_qc.tsv","table":table}]}
+    # Respect existing objective-size limits for wide real datasets.
+    encoded=json.dumps(contract,separators=(",",":"),ensure_ascii=False)
+    if len(task)+len(encoded)+20>3900:
+        table.pop("key",None);table.pop("keys",None)
+        encoded=json.dumps(contract,separators=(",",":"),ensure_ascii=False)
+    return task+"\nOutput contract: "+encoded
 
 def run(args, folder, name, raw, genes, ref):
     from backend.services import workspace_objective
@@ -178,7 +195,7 @@ def run(args, folder, name, raw, genes, ref):
         if previous is None:os.environ.pop("GEO_WORKSPACE_INVITE",None)
         else:os.environ["GEO_WORKSPACE_INVITE"] = previous
     owner = store.auth(store.login("bioqa",password)["token"])
-    obj = objective(name)
+    obj = objective(name,ref)
     check(workspace_objective.route(obj)["kind"]=="agent",
           "General Agent Engine upgrade not active; install it before running this case")
     p = store.create_project(owner,"RNA-seq QC acceptance benchmark","",""+obj)
@@ -216,9 +233,10 @@ def run(args, folder, name, raw, genes, ref):
             time.sleep(1)
         details.update(job_status=current["status"],error=current.get("error"),
                        completed=state.get("completed"),total=state.get("total"),
-                       steps=state.get("steps",[]),agent_plan=state.get("agent_plan",[]))
+                       steps=state.get("steps",[]),agent_plan=state.get("agent_plan",[]),
+                       agent_plan_attempts=state.get("agent_plan_attempts",[]))
         if current["status"]!="executed_unvalidated":
-            details.update(verdict="EXECUTION_FAILED",
+            details.update(verdict="INCOMPLETE" if current["status"]=="infrastructure_error" else "EXECUTION_FAILED",
                            errors=[current.get("error") or "Job did not complete"])
             return details
         check(state.get("completed")==state.get("total"), "Incomplete stage execution")

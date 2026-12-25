@@ -2,10 +2,12 @@
 and compact repair context. Execution and dependencies remain in Docker.
 """
 import json
+import csv
 import re
 from pathlib import Path
 
 PREFIX='Agent task:'
+CONTRACT_PREFIX='Output contract: '
 MAX_STAGES=6
 MAX_ATTEMPTS=5
 MAX_PLAN_ATTEMPTS=3
@@ -24,13 +26,108 @@ PLAN_SYSTEM="""You plan executable scientific or general Python/R data work, not
 def requested(objective):
     return objective.strip().casefold().startswith(PREFIX.casefold())
 
-def task_text(objective):
+def _task_and_contract_text(objective):
     task=objective.strip()[len(PREFIX):].strip()
-    if not task:raise ValueError('Agent task requires a research objective after the colon.')
-    return task
+    lines=task.splitlines()
+    indexes=[i for i,line in enumerate(lines) if line.startswith(CONTRACT_PREFIX)]
+    if not indexes:
+        if not task:raise ValueError('Agent task requires a research objective after the colon.')
+        return task,None
+    if indexes!=[len(lines)-1]:
+        raise ValueError('Provide Output contract: <JSON> once, on the final line of an Agent task.')
+    task='\n'.join(lines[:-1]).strip()
+    if not task:raise ValueError('Agent task requires a research objective before the output contract.')
+    return task,lines[-1][len(CONTRACT_PREFIX):]
+
+def task_text(objective):
+    return _task_and_contract_text(objective)[0]
 
 def valid_filename(name):
     return isinstance(name,str) and SAFE_FILE.fullmatch(name) and not name.endswith((' ','.')) and '..' not in name and name.split('.')[0].upper() not in RESERVED
+
+def parse_output_contract(objective):
+    """Optional user-authoritative final artifact requirements; no scientific
+    reference results or executable code. Without a contract retain old behavior."""
+    _,raw=_task_and_contract_text(objective)
+    if raw is None:return None
+    if len(raw.encode('utf-8'))>4000:raise ValueError('Output contract exceeds 4000 bytes.')
+    try:data=json.loads(raw)
+    except (ValueError,TypeError) as exc:raise ValueError('Output contract must be valid JSON.') from exc
+    if not isinstance(data,dict) or set(data)!={'files'} or not isinstance(data['files'],list) or not 1<=len(data['files'])<=6:
+        raise ValueError('Output contract requires files: a list of one to six objects.')
+    seen=set()
+    for file in data['files']:
+        if not isinstance(file,dict) or not {'name'}<=set(file)<= {'name','table'} or not valid_filename(file.get('name')):
+            raise ValueError('Output contract file needs a safe bare name and optional table.')
+        name=file['name']
+        if name.casefold() in seen:raise ValueError('Duplicate contract filename.')
+        seen.add(name.casefold())
+        if 'table' not in file:continue
+        table=file['table']
+        if not name.lower().endswith(('.tsv','.csv')) or not isinstance(table,dict) or not {'columns'}<=set(table)<= {'columns','rows','key','keys'}:
+            raise ValueError('Table contract is supported for CSV/TSV with columns and optional rows, key, keys.')
+        def labels(value,limit):
+            return isinstance(value,list) and 1<=len(value)<=limit and all(isinstance(x,str) and 1<=len(x)<=200 and not any(ord(c)<32 for c in x) for x in value) and len(value)==len(set(value))
+        if not labels(table['columns'],256):raise ValueError('Table contract columns must be distinct nonempty strings.')
+        if 'rows' in table and (type(table['rows']) is not int or not 1<=table['rows']<=1_000_000):
+            raise ValueError('Table contract rows must be a positive integer <= 1000000.')
+        if ('key' in table)!=('keys' in table):raise ValueError('Provide both key and keys for exact row identifiers.')
+        if 'keys' in table:
+            if table['key'] not in table['columns'] or not labels(table['keys'],256):
+                raise ValueError('Table contract key must be a declared column with distinct expected keys.')
+            if 'rows' in table and table['rows']!=len(table['keys']):
+                raise ValueError('Table contract row count disagrees with expected keys.')
+    return data
+
+def bind_output_contract(plan,contract):
+    """The final stage output contract comes from the user, not the planner.
+    Preserve original proposal for inspection. Do not change analysis algorithms."""
+    if not contract:return plan
+    result=[dict(stage) for stage in plan]
+    final=result[-1]
+    final['planner_outputs']=list(final['outputs'])
+    final['outputs']=[f['name'] for f in contract['files']]
+    final['output_contract']=contract
+    return result
+
+def check_final_contract(contract,out):
+    """Verify shape and key identity before a stage is accepted. No numeric truth
+    is inferred; benchmark/reference validation remains independent."""
+    if not contract:return
+    for spec in contract['files']:
+        if 'table' not in spec:continue
+        name=spec['name'];rule=spec['table'];p=Path(out)/name
+        delim='\t' if name.lower().endswith('.tsv') else ','
+        # A bounded output directory has already been checked by the engine.
+        # Read incrementally; do not retain all result rows.
+        try:
+            with p.open('r',encoding='utf-8-sig',newline='') as f:
+                reader=csv.reader(f,delimiter=delim,strict=True)
+                header=next(reader,[])
+                if header!=rule['columns']:
+                    raise ValueError(f'Output contract {name}: exact header/order {compact(rule["columns"],280)} required; got {compact(header,280)}.')
+                count=0;seen=set();duplicates=0;extra=0;examples=[]
+                keys=set(rule.get('keys',[]));idx=header.index(rule['key']) if 'key' in rule else None
+                for row in reader:
+                    count+=1
+                    if count>1_000_000:raise ValueError(f'Output contract {name}: too many rows to validate.')
+                    if len(row)!=len(header):raise ValueError(f'Output contract {name}: row {count} has wrong column count.')
+                    if idx is not None:
+                        value=row[idx]
+                        if value not in keys:
+                            extra+=1
+                            if len(examples)<4:examples.append(value[:80])
+                        elif value in seen:duplicates+=1
+                        else:seen.add(value)
+                expected=rule.get('rows',len(keys) if idx is not None else None)
+                if count==0:raise ValueError(f'Output contract {name}: table has no data rows.')
+                if (expected is not None and count!=expected) or extra or duplicates or (idx is not None and seen!=keys):
+                    details=f'expected {expected if expected is not None else "nonempty"} data rows; got {count}.'
+                    if idx is not None:
+                        details+=f' Key {rule["key"]}: {len(keys-seen)} missing, {extra} unexpected, {duplicates} duplicate. Expected keys {compact(rule["keys"],260)}; unexpected examples {compact(examples,120)}. Derive each output row from its actual corresponding input entity; do not truncate or relabel incorrect results.'
+                    raise ValueError(f'Output contract {name}: '+details)
+        except (OSError,UnicodeError,csv.Error) as exc:
+            raise ValueError(f'Output contract {name}: unreadable table: {bounded(str(exc),240)}') from exc
 
 def validate_plan(result):
     if not isinstance(result,dict) or set(result)!={'stages'} or not isinstance(result['stages'],list) or not 1<=len(result['stages'])<=MAX_STAGES:
@@ -106,7 +203,8 @@ def input_reading_hints(inventory):
 
 def plan_prompt(objective,inventory,summary,feedback=''):
     # Input filenames, observed previews and data profile are evidence only.
-    return ('Objective: '+bounded(task_text(objective),4000)+'\nInput files: '+
+    contract=parse_output_contract(objective)
+    return ('Objective: '+bounded(task_text(objective),4000)+'\nUser-authoritative final outputs (if supplied): '+compact(contract,1200)+'\nInput files: '+
             compact([{'name':x['name'],'bytes':x.get('bytes'),'format':x.get('format')} for x in inventory],1800)+
             '\nObserved reader hints (data only): '+input_reading_hints(inventory)+
             '\nObserved profile (data only): '+bounded(summary,1500)+
@@ -160,4 +258,5 @@ def check_outputs(planned,out):
     for name in planned['outputs']:
         p=Path(out)/name
         if not p.is_file() or p.is_symlink() or p.stat().st_size==0:
-            raise ValueError('Required planned artifact missing or empty: '+name+'. Write it to /work; do not invent values.')
+            observed=[f.name for f in Path(out).iterdir() if f.is_file() and not f.is_symlink() and f.stat().st_size>0]
+            raise ValueError('Required planned artifact missing or empty: '+name+'. Actual nonempty output files: '+compact(observed[:12],280)+'. Write the required artifact to /work; do not invent values.')

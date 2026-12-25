@@ -67,7 +67,8 @@ def build_agent_prompt(stage, planned, objective, inventory, previous, feedback,
     # profile previews. Never put expected numerical values in this prompt.
     base=('CURRENT stage: '+stage+': '+planned['phase']+' — '+agent.bounded(planned['title'],120)+
           '\nCURRENT TASK: '+agent.bounded(planned['task'],650)+
-          '\nREQUIRED OUTPUT FILES: '+agent.compact(planned['outputs'],750)+
+          '\nREQUIRED OUTPUT FILES (authoritative; override conflicting planner filenames): '+agent.compact(planned['outputs'],750)+
+          ('\nUSER FINAL OUTPUT CONTRACT: '+agent.compact(planned['output_contract'],1500) if planned.get('output_contract') else '')+
           '\nUser objective: '+agent.bounded(agent.task_text(objective),1300 if repair else 2500)+
           '\n'+agent.bounded(instruction,750)+
           '\nEXACT INPUT FILES: '+agent.compact(['/inputs/'+x['name'] for x in inventory],850)+
@@ -118,6 +119,10 @@ def _request(system,prompt,schema,raw_path,predict):
     # the GCP reverse tunnel commonly listens on 127.0.0.1 only.
     address = '[::1]' if url.hostname=='::1' else '127.0.0.1'
     endpoint = 'http://'+address+':11434/api/chat'
+    # Qwen3 defaults to long thinking; structured jobs use non-thinking
+    # unless an operator deliberately opts in. Other models are unchanged.
+    if payload['model'].split(':',1)[0]=='qwen3':
+        payload['think']=os.getenv('GEO_LLM_THINK','0')=='1'
     req = Request(endpoint, data=json.dumps(payload).encode(), headers={'Content-Type':'application/json'})
     try:
         with urlopen(req, timeout=600) as f:

@@ -250,6 +250,82 @@ class AgentTests(unittest.TestCase):
         self.assertIn('Reviewed experimental design missing',state['error'])
         self.assertIn('not proof that data are unsuitable',state['error'])
 
+    def test_output_contract_validates_and_binds_final_names(self):
+        c={'files':[{'name':'expected.tsv','table':{'columns':['id','value'],'rows':2,'key':'id','keys':['a','b']}}]}
+        objective=OBJ+'\nOutput contract: '+json.dumps(c)
+        self.assertEqual(agent.task_text(objective),agent.task_text(OBJ))
+        self.assertEqual(agent.parse_output_contract(objective),c)
+        plan=agent.bind_output_contract(self.plan,c)
+        self.assertEqual(plan[0]['outputs'],['data.tsv'])
+        self.assertEqual(plan[-1]['planner_outputs'],['report.txt'])
+        self.assertEqual(plan[-1]['outputs'],['expected.tsv'])
+        self.assertEqual(self.plan[-1]['outputs'],['report.txt'])
+        p=build_agent_prompt('agent_03',plan[-1],objective,self.inventory,[],'','summary','Approved packages')
+        self.assertIn('USER FINAL OUTPUT CONTRACT',p)
+        self.assertIn('expected.tsv',p)
+        self.assertIn('override conflicting planner filenames',p)
+        self.assertEqual(agent.parse_output_contract(OBJ),None)
+        for bad in ({'files':[{'name':'../x'}]}, {'files':[{'name':'a.tsv','table':{'columns':['id'],'key':'id'}}]},
+                    {'files':[{'name':'a.tsv','table':{'columns':['id'],'rows':1,'key':'id','keys':['a','b']}}]},
+                    {'files':[{'name':'a.tsv','table':{'columns':['id','id']}}]}):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                agent.parse_output_contract(OBJ+'\nOutput contract: '+json.dumps(bad))
+
+    def test_output_contract_rejects_wrong_axis_and_duplicates(self):
+        out=self.root/'out';out.mkdir()
+        f=out/'qc.tsv'
+        c={'files':[{'name':'qc.tsv','table':{'columns':['sample_id','value'],'rows':2,'key':'sample_id','keys':['sample-A','sample-B']}}]}
+        f.write_text('sample_id\tvalue\nsample-B\t1\nsample-A\t2\n')
+        agent.check_final_contract(c,out)
+        for content in ('sample_id\tvalue\n0\t4\n1\t5\n2\t6\n',
+                        'sample_id\tvalue\nsample-A\t1\nsample-A\t2\n',
+                        'sample_id\twrong\nsample-A\t2\nsample-B\t4\n',
+                        'sample_id\tvalue\n',
+                        'sample_id\tvalue\nsample-A\t1\n'):
+            with self.subTest(content=content):
+                f.write_text(content)
+                with self.assertRaisesRegex(ValueError,'Output contract qc.tsv'):
+                    agent.check_final_contract(c,out)
+
+    def test_worker_repairs_mismatched_planner_and_row_axis(self):
+        c={'files':[{'name':'sample_qc.tsv','table':{'columns':['sample_id','library_size'],'rows':2,'key':'sample_id','keys':['a','b']}}]}
+        objective=OBJ+'\nOutput contract: '+json.dumps(c)
+        plan=agent.validate_plan({'stages':[dict(RAW_PLAN['stages'][1],outputs=['results.tsv'])]})
+        run=self.root/'run';run.mkdir()
+        state={'run_id':'test','accession':'','objective':objective,'status':'queued','completed':0,'total':4,'steps':[]}
+        save(run,state);prompts=[]
+        def gen(prompt,raw):
+            prompts.append(prompt)
+            return response('print("attempt '+str(len(prompts))+'")')
+        def runner(inputs,previous,script,out,log):
+            f=out/'sample_qc.tsv'
+            if len(prompts)==1:
+                f.write_text('sample_id\tlibrary_size\n0\t7\n1\t8\n2\t9\n')
+            else:
+                f.write_text('sample_id\tlibrary_size\na\t2\nb\t4\n')
+            return 0,'ok'
+        with patch.object(ex,'generate_plan',return_value=plan),patch.object(ex,'generate',side_effect=gen),patch.object(ex,'docker_execute',side_effect=runner),patch.object(ex,'preflight',return_value='sha256:test'):
+            ex.LOCK.acquire();ex.worker(run,state,self.inputs,{},{})
+        state=read_state(run)
+        self.assertEqual(state['status'],'executed_unvalidated',state.get('error'))
+        self.assertEqual(state['agent_plan'][0]['planner_outputs'],['results.tsv'])
+        self.assertEqual(state['agent_plan'][0]['outputs'],['sample_qc.tsv'])
+        self.assertEqual(len(prompts),2)
+        self.assertIn('expected 2 data rows; got 3',prompts[1])
+        self.assertIn('FAILED SOURCE',prompts[1])
+        self.assertTrue((run/'previous'/'agent_01'/'sample_qc.tsv').exists())
+        self.assertTrue(research_bundle.build(run,state,'dynamic',False,False))
+
+    def test_qwen_thinking_setting(self):
+        class Reply:
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def read(self,*args):return json.dumps({'message':{'content':json.dumps(RAW_PLAN)},'done_reason':'stop'}).encode()
+        for flag in ('0','1'):
+            with patch('backend.services.dynamic_llm.urlopen',return_value=Reply()) as mock,patch.dict('os.environ',{'LLM_MODEL':'qwen3:8b','GEO_LLM_THINK':flag}):
+                generate_plan(OBJ,self.inventory,'Observed table',self.root/'raw.json')
+                self.assertIs(json.loads(mock.call_args.args[0].data)['think'],flag=='1')
+
     def test_persistent_missing_output_does_not_advance(self):
         def gen(*args):return response('print("fixture")')
         def runner(inputs,previous,script,out,log):
