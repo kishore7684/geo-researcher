@@ -53,8 +53,10 @@ def parse_output_contract(objective):
     if len(raw.encode('utf-8'))>4000:raise ValueError('Output contract exceeds 4000 bytes.')
     try:data=json.loads(raw)
     except (ValueError,TypeError) as exc:raise ValueError('Output contract must be valid JSON.') from exc
-    if not isinstance(data,dict) or set(data)!={'files'} or not isinstance(data['files'],list) or not 1<=len(data['files'])<=6:
+    if not isinstance(data,dict) or not {'files'}<=set(data)<={'files','mode'} or not isinstance(data['files'],list) or not 1<=len(data['files'])<=6:
         raise ValueError('Output contract requires files: a list of one to six objects.')
+    if data.get('mode','planned') not in ('planned','single_script'):
+        raise ValueError('Output contract mode must be planned or single_script.')
     seen=set()
     for file in data['files']:
         if not isinstance(file,dict) or not {'name'}<=set(file)<= {'name','table'} or not valid_filename(file.get('name')):
@@ -78,6 +80,16 @@ def parse_output_contract(objective):
             if 'rows' in table and table['rows']!=len(table['keys']):
                 raise ValueError('Table contract row count disagrees with expected keys.')
     return data
+
+def single_script_plan(contract):
+    """An explicitly atomic objective needs no speculative intermediate names.
+    The same sandbox, retries and final artifact validation still apply."""
+    if not contract or contract.get('mode')!='single_script':
+        raise ValueError('Single-script mode requires an explicit output contract.')
+    return [{'id':'agent_01','title':'Execute complete objective','phase':'analysis',
+             'task':'Execute the complete user objective in ONE script. Read actual inputs directly, validate prerequisites, perform every requested calculation, and save the required final artifacts. This is the only executable stage; no intermediate or later stages exist. Never fabricate results.',
+             'outputs':[f['name'] for f in contract['files']],
+             'output_contract':contract}]
 
 def bind_output_contract(plan,contract):
     """The final stage output contract comes from the user, not the planner.

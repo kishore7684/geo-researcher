@@ -316,6 +316,58 @@ class AgentTests(unittest.TestCase):
         self.assertTrue((run/'previous'/'agent_01'/'sample_qc.tsv').exists())
         self.assertTrue(research_bundle.build(run,state,'dynamic',False,False))
 
+    def test_single_script_mode_is_explicit_and_generic(self):
+        contract={'mode':'single_script','files':[{'name':'summary.csv'},{'name':'figure.png'}]}
+        objective=OBJ+'\nOutput contract: '+json.dumps(contract)
+        self.assertEqual(agent.parse_output_contract(objective),contract)
+        plan=agent.single_script_plan(contract)
+        self.assertEqual(len(plan),1)
+        self.assertEqual(plan[0]['outputs'],['summary.csv','figure.png'])
+        self.assertEqual(plan[0]['output_contract'],contract)
+        self.assertEqual(plan[0]['id'],'agent_01')
+        self.assertIn('only executable stage',plan[0]['task'])
+        for mode in ('auto',None,True,{},'single-script'):
+            with self.subTest(mode=mode),self.assertRaisesRegex(ValueError,'contract mode'):
+                agent.parse_output_contract(OBJ+'\nOutput contract: '+json.dumps(dict(contract,mode=mode)))
+        for invalid in (None,{'files':contract['files']},dict(contract,mode='planned')):
+            with self.assertRaises(ValueError):agent.single_script_plan(invalid)
+
+    def test_single_script_worker_no_planner_and_contract_retry(self):
+        contract={'mode':'single_script','files':[{'name':'sample_qc.tsv','table':{'columns':['sample_id','library_size'],'rows':2,'key':'sample_id','keys':['a','b']}}]}
+        objective=OBJ+'\nOutput contract: '+json.dumps(contract)
+        run=self.root/'atomic';run.mkdir()
+        state={'run_id':'test','accession':'','objective':objective,'status':'queued','completed':0,'total':4,'steps':[]}
+        save(run,state);prompts=[]
+        def gen(prompt,raw):
+            prompts.append(prompt)
+            return response('print("attempt '+str(len(prompts))+'")')
+        def runner(inputs,previous,script,out,log):
+            self.assertEqual(script.stem,'agent_01')
+            if len(prompts)==1:
+                (out/'wrong.tsv').write_text('not the required artifact')
+            elif len(prompts)==2:
+                (out/'sample_qc.tsv').write_text('sample_id\tlibrary_size\n0\t7\n1\t8\n2\t9\n')
+            else:
+                (out/'sample_qc.tsv').write_text('sample_id\tlibrary_size\na\t2\nb\t4\n')
+            return 0,'ok'
+        with patch.object(ex,'generate_plan') as planner,patch.object(ex,'generate',side_effect=gen),patch.object(ex,'docker_execute',side_effect=runner),patch.object(ex,'preflight',return_value='sha256:test'):
+            ex.LOCK.acquire();ex.worker(run,state,self.inputs,{},{})
+            planner.assert_not_called()
+        state=read_state(run)
+        self.assertEqual(state['status'],'executed_unvalidated',state.get('error'))
+        self.assertEqual(state['agent_mode'],'single_script')
+        self.assertEqual(state['agent_plan_attempts'],[])
+        self.assertEqual(state['completed'],2)
+        self.assertEqual(state['total'],2)
+        self.assertEqual(len(state['agent_plan']),1)
+        self.assertEqual(len(prompts),3)
+        self.assertIn('only executable stage',prompts[0])
+        self.assertIn('sample_qc.tsv',prompts[0])
+        self.assertIn('Required planned artifact missing or empty: sample_qc.tsv',prompts[1])
+        self.assertIn('expected 2 data rows; got 3',prompts[2])
+        self.assertTrue((run/'previous'/'agent_01'/'sample_qc.tsv').is_file())
+        self.assertTrue(research_bundle.build(run,state,'dynamic',False,False))
+
     def test_qwen_thinking_setting(self):
         class Reply:
             def __enter__(self):return self

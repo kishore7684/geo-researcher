@@ -158,7 +158,7 @@ def objective(name, reference=None):
             "from sample calculations. Use the original unfiltered counts, no normalization or imputation. "
             "Return one final TSV file named sample_qc.tsv with exact columns in this order: "
             "sample_id, library_size, detected_genes, zero_count_pct. Each sample appears exactly once. "
-            "Save the TSV under /work in the final stage. No plots or additional analysis needed. "
+            "Save the TSV under /work in the one executable stage. No plots or additional analysis needed. "
             "Use actual data and execute the code, never invent outputs.")
 
 
@@ -169,7 +169,7 @@ def objective(name, reference=None):
         table["rows"]=len(reference)
         if len(reference)<=256:
             table.update(key="sample_id",keys=[r["sample_id"] for r in reference])
-    contract={"files":[{"name":"sample_qc.tsv","table":table}]}
+    contract={"mode":"single_script","files":[{"name":"sample_qc.tsv","table":table}]}
     # Respect existing objective-size limits for wide real datasets.
     encoded=json.dumps(contract,separators=(",",":"),ensure_ascii=False)
     if len(task)+len(encoded)+20>3900:
@@ -233,14 +233,16 @@ def run(args, folder, name, raw, genes, ref):
             time.sleep(1)
         details.update(job_status=current["status"],error=current.get("error"),
                        completed=state.get("completed"),total=state.get("total"),
-                       steps=state.get("steps",[]),agent_plan=state.get("agent_plan",[]),
+                       steps=state.get("steps",[]),agent_mode=state.get("agent_mode"),agent_plan=state.get("agent_plan",[]),
                        agent_plan_attempts=state.get("agent_plan_attempts",[]))
         if current["status"]!="executed_unvalidated":
             details.update(verdict="INCOMPLETE" if current["status"]=="infrastructure_error" else "EXECUTION_FAILED",
                            errors=[current.get("error") or "Job did not complete"])
             return details
         check(state.get("completed")==state.get("total"), "Incomplete stage execution")
-        check(bool(state.get("agent_plan")), "General agent planning did not execute")
+        check(state.get("agent_mode")=="single_script" and len(state.get("agent_plan",[]))==1,
+              "Atomic agent route not active; expected one executable stage")
+        check(not state.get("agent_plan_attempts"), "Atomic task unexpectedly called the planner")
         successes=[s for s in state.get("steps",[]) if s.get("status")=="passed_execution" and
                    s.get("generator") in ("llm","llm_retry_same_script") and s.get("stage","").startswith("agent_")]
         check(successes, "No successful LLM-generated stage")

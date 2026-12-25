@@ -222,25 +222,31 @@ def worker(run,state,source,metadata,plan):
         agent_plan=None
         if agent.requested(state['objective']):
             output_contract=agent.parse_output_contract(state['objective'])
-            problem=''
-            save(run,state,stage='Planning',agent_plan_attempts=[])
-            for plan_attempt in range(1,agent.MAX_PLAN_ATTEMPTS+1):
+            if output_contract and output_contract.get('mode')=='single_script':
                 control.check()
-                try:
-                    agent_plan=generate_plan(state['objective'],inventory,summary,run/f'agent_plan_attempt_{plan_attempt}.json',problem)
+                agent_plan=agent.single_script_plan(output_contract)
+                save(run,state,agent_mode='single_script',agent_plan_attempts=[])
+            else:
+                save(run,state,agent_mode='planned')
+                problem=''
+                save(run,state,stage='Planning',agent_plan_attempts=[])
+                for plan_attempt in range(1,agent.MAX_PLAN_ATTEMPTS+1):
                     control.check()
-                    agent_plan=agent.bind_output_contract(agent_plan,output_contract)
-                    state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'accepted'})
-                    break
-                except OllamaConnectionError as e:
-                    state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'infrastructure_error','error':str(e)})
-                    raise
-                except (ValueError,KeyError,TypeError) as e:
-                    problem=str(e)[:500]
-                    state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'retryable_error','error':problem})
-                    save(run,state)
-            if not agent_plan:
-                save(run,state,status='failed',error=f'Agent plan invalid after {agent.MAX_PLAN_ATTEMPTS} attempts: '+problem);return
+                    try:
+                        agent_plan=generate_plan(state['objective'],inventory,summary,run/f'agent_plan_attempt_{plan_attempt}.json',problem)
+                        control.check()
+                        agent_plan=agent.bind_output_contract(agent_plan,output_contract)
+                        state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'accepted'})
+                        break
+                    except OllamaConnectionError as e:
+                        state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'infrastructure_error','error':str(e)})
+                        raise
+                    except (ValueError,KeyError,TypeError) as e:
+                        problem=str(e)[:500]
+                        state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'retryable_error','error':problem})
+                        save(run,state)
+                if not agent_plan:
+                    save(run,state,status='failed',error=f'Agent plan invalid after {agent.MAX_PLAN_ATTEMPTS} attempts: '+problem);return
             save(run,state,agent_plan=agent_plan,total=len(agent_plan)+1)
         count_spec=None if inspection or sc_spec or qc_spec or agent_plan else choose_count_table(exploration,state['objective'])
         verified=not inspection and not sc_spec and requested(state['objective'])
