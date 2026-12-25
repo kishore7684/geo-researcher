@@ -241,7 +241,7 @@ def run(args, folder, name, raw, genes, ref, case=None):
         check(agent_runtime.requested(obj),"General Agent Engine upgrade not active")
     p = store.create_project(owner,case.TITLE if case else "RNA-seq QC acceptance benchmark","",obj)
     store.upload(owner,p["id"],name,raw)
-    if task in ("enrichment","grn","methylation","methylation-classifier"):
+    if task in ("enrichment","grn","methylation","methylation-classifier","atac","chip"):
         for extra_name,extra_raw in case.extra_inputs(ref).items():
             store.upload(owner,p["id"],extra_name,extra_raw)
     if task=="differential":
@@ -277,13 +277,19 @@ def run(args, folder, name, raw, genes, ref, case=None):
             details.update(retained_probes=len(ref.tables["dmp_results.tsv"]))
     elif case:
         case.write_reference(folder/"reference",ref)
+        if task in ("atac","chip"):
+            details.update(peaks_a=len(ref.a),peaks_b=len(ref.b),annotation_genes=len(ref.genes),
+                           provenance=ref.provenance,
+                           extra_input_sha256={k:hashlib.sha256(v).hexdigest() for k,v in case.extra_inputs(ref).items()})
         if task=="enrichment":
             details.update(gene_sets=len(ref.sets),foreground_genes=len(ref.foreground),
                            null_draws=case.NULL_DRAWS,provenance=ref.provenance,
                            extra_input_sha256={k:hashlib.sha256(v).hexdigest() for k,v in case.extra_inputs(ref).items()})
     else:(folder/"reference.tsv").write_bytes(table_bytes(ref))
     (folder/"job_info.json").write_text(json.dumps(details,indent=2),encoding="utf-8")
-    if task=="enrichment":
+    if task in ("atac","chip"):
+        print("Job:",job["id"],"Peaks A:",len(ref.a),"Peaks B:",len(ref.b),"Annotation genes:",len(ref.genes),flush=True)
+    elif task=="enrichment":
         print("Job:",job["id"],"Ranked genes:",genes,"Gene sets:",len(ref.sets),flush=True)
     else:
         print("Job:",job["id"],"Genes:",genes,"Samples:",sample_count,flush=True)
@@ -333,6 +339,7 @@ def run(args, folder, name, raw, genes, ref, case=None):
               "Final planned stage did not execute as generated code")
         check(successes[-1].get("independent_validation")=="passed", "Final stage lacks independent acceptance")
         if task in ("differential","singlecell","grn","methylation","methylation-classifier"):case.verify_execution(ref,successes[-1])
+        if task in ("atac","chip"):check(successes[-1].get("language")=="python","Expected generated Python script")
         stage=successes[-1]["stage"]
         names={a.get("name") for a in successes[-1].get("artifacts",[])}
         check(set(output_names).issubset(names), "Final stage omitted required benchmark artifacts")
@@ -377,11 +384,15 @@ def main():
     choice.add_argument("--latest-real-de",action="store_true",help="Use latest real GSE60450 PASS for enrichment")
     choice.add_argument("--synthetic",action="store_true",help="Run live model with seeded known-count fixture")
     choice.add_argument("--self-test",action="store_true",help="Offline reference-validator self-test")
-    p.add_argument("--task",choices=["qc","expression","differential","enrichment","singlecell","grn","methylation","methylation-classifier"],default="qc",help="Acceptance case (default: count QC)")
+    p.add_argument("--task",choices=["qc","expression","differential","enrichment","singlecell","grn","methylation","methylation-classifier","atac","chip"],default="qc",help="Acceptance case (default: count QC)")
     p.add_argument("--reviewed-gse60450",action="store_true",
                    help="Confirm documented GSE60450 luminal stage/replicate mapping for differential QA")
     p.add_argument("--reviewed-gse67602",action="store_true",help="Confirm the supplied GSE67602 matrix has reviewed count units and genes-by-cells orientation")
     p.add_argument("--reviewed-gse32393",action="store_true",help="Confirm reviewed GSE32393 processed beta values and GEO sample status")
+    p.add_argument("--peak-b",type=Path,help="Second reviewed peak set for real ATAC or ChIP QA")
+    p.add_argument("--gtf",type=Path,help="Matching GENCODE-style gene annotation for real ATAC or ChIP QA")
+    p.add_argument("--reviewed-intervals",action="store_true",help="Confirm both peak sets and gene annotation use the same GRCh38 assembly")
+    p.add_argument("--assembly",choices=["GRCh38"],help="Reviewed assembly for real peak QA (GRCh38 only)")
     p.add_argument("--tf-list",type=Path,help="Reviewed gene IDs, one TF per line, for real GRN QA (optional)")
     p.add_argument("--gene2go",type=Path,help="Local NCBI gene2go.gz for mouse GO enrichment QA")
     p.add_argument("--gmt",type=Path,action="append",default=[],help="Local authorized Entrez GMT, repeat for multiple collections")
@@ -418,11 +429,17 @@ def main():
             else:from qa import methylation_classifier_benchmark as case
         except ImportError as exc:
             p.error("Methylation QA requires NumPy in the host venv: "+str(exc))
+    elif args.task in ("atac","chip"):
+        from qa.peak_benchmark import Case
+        case=Case(args.task)
     elif args.task=="enrichment":
         from qa import enrichment_benchmark as case
     check(not args.latest_real_de or args.task=="enrichment","--latest-real-de requires --task enrichment")
     check(not (args.gene2go or args.gmt) or args.task=="enrichment","Gene-set inputs require --task enrichment")
     check(not args.tf_list or (args.task=="grn" and args.input is not None),"--tf-list requires real --task grn --input")
+    check(not (args.peak_b or args.gtf or args.assembly or args.reviewed_intervals) or
+          (args.task in ("atac","chip") and args.input is not None),
+          "Peak metadata options require real --task atac/chip --input")
     if args.self_test:
         if case:case.self_test()
         else:self_test()
@@ -454,6 +471,12 @@ def main():
         check(args.synthetic or args.reviewed_gse32393,"Real methylation QA requires --reviewed-gse32393 after reviewing beta units and GEO sample status.")
         raw,reference=case.fixture(args.seed) if args.synthetic else case.real_inputs(args.input,args.seed)
         genes=len(reference.genes)
+    elif args.task in ("atac","chip"):
+        name=case.NAME
+        check(args.synthetic or (args.reviewed_intervals and args.assembly=="GRCh38"),
+              "Real peak QA requires reviewed matching GRCh38 assembly (--reviewed-intervals --assembly GRCh38)")
+        raw,reference=case.fixture(args.seed) if args.synthetic else case.real_inputs(args.input,args.peak_b,args.gtf,args.assembly)
+        genes=len(reference.genes)
     elif args.synthetic:
         if args.task=="differential":name=case.SYNTHETIC_NAME;raw=case.fixture(args.seed)
         else:name="synthetic_counts.tsv.gz";raw=fixture(args.seed)
@@ -465,9 +488,9 @@ def main():
         check(args.synthetic or args.reviewed_gse60450,
               "Real differential QA requires --reviewed-gse60450 after reviewing the documented four-sample selection.")
         genes,reference=case.read_reference(raw,name.lower().endswith(".gz"),synthetic=args.synthetic,name=name)
-    elif args.task not in ("enrichment","singlecell","grn","methylation","methylation-classifier"):
+    elif args.task not in ("enrichment","singlecell","grn","methylation","methylation-classifier","atac","chip"):
         genes,reference=(case.read_reference if case else read_reference)(raw,name.lower().endswith(".gz"))
-    prefix={"qc":"bioqc_","expression":"bioexpression_","differential":"biode_","enrichment":"bioenrichment_","singlecell":"biosinglecell_","grn":"biogrn_","methylation":"biomethylation_","methylation-classifier":"biomethclf_"}[args.task]
+    prefix={"qc":"bioqc_","expression":"bioexpression_","differential":"biode_","enrichment":"bioenrichment_","singlecell":"biosinglecell_","grn":"biogrn_","methylation":"biomethylation_","methylation-classifier":"biomethclf_","atac":"bioatac_","chip":"biochip_"}[args.task]
     folder=Path(__file__).resolve().parent/"qa_reports"/(prefix+datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid4().hex[:8])
     folder.mkdir(parents=True)
     if not shutil.which("docker"):
