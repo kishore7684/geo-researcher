@@ -132,6 +132,22 @@ def ollama_check(r):
         log.write_text(str(e),encoding='utf-8')
         return r.record('Ollama model available','BLOCKED','Local Ollama unreachable; see log',time.monotonic()-t,log)
 
+def llm_check(r):
+    from backend.services.dynamic_llm import llm_provider, deepseek_preflight, LLMConnectionError
+    t=time.monotonic();log=r.folder/'deepseek_preflight.log'
+    try:
+        if llm_provider()=='ollama':
+            return ollama_check(r)
+        info=deepseek_preflight()
+        log.write_text(json.dumps(info,indent=2),encoding='utf-8')
+        return r.record('DeepSeek model available','PASS','API configuration/model verified; no generation or balance check',time.monotonic()-t,log,info)
+    except LLMConnectionError as e:
+        log.write_text(str(e),encoding='utf-8')
+        return r.record('LLM provider available','BLOCKED',str(e),time.monotonic()-t,log)
+    except Exception:
+        log.write_text('Invalid provider preflight response.',encoding='utf-8')
+        return r.record('LLM provider available','BLOCKED','Provider preflight failed; check configuration',time.monotonic()-t,log)
+
 def cleanup_case(folder):
     """On failure/timeout only, remove containers owned by this isolated QA job."""
     marker=folder/'job_id.txt'
@@ -172,8 +188,8 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     mode=p.add_mutually_exclusive_group()
     mode.add_argument('--regression-only',action='store_true',help='Run only existing automated regression tests')
-    mode.add_argument('--offline',action='store_true',help='Regression + synthetic API (no Docker or Ollama calls)')
-    mode.add_argument('--live-only',action='store_true',help='Repeat isolated API, Docker and Ollama checks without rerunning the regression suite')
+    mode.add_argument('--offline',action='store_true',help='Regression + synthetic API (no Docker or LLM calls)')
+    mode.add_argument('--live-only',action='store_true',help='Repeat isolated API, Docker and LLM checks without rerunning the regression suite')
     p.add_argument('--skip-dynamic',action='store_true',help='Skip live LLM job but still test Docker bulk if available')
     p.add_argument('--job-timeout',type=int,default=1200,help='Per live job polling limit, seconds (default 1200)')
     args=p.parse_args()
@@ -196,15 +212,15 @@ def main():
             except ImportError:api_ok=False;r.record('Synthetic authenticated API','BLOCKED','Install optional test dependency: python -m pip install httpx')
             else:api_ok=run_case(r,'api','Synthetic authenticated API',120)['status']=='PASS'
             if args.offline:
-                r.record('Docker and Ollama live execution','SKIP','Not requested (--offline)')
+                r.record('Docker and LLM live execution','SKIP','Not requested (--offline)')
             else:
                 docker_ok=docker_check(r)['status']=='PASS'
-                ollama_ok=ollama_check(r)['status']=='PASS'
+                llm_ok=llm_check(r)['status']=='PASS'
                 if docker_ok and api_ok:run_case(r,'bulk','Live Docker reviewed DESeq2',args.job_timeout,live=True)
                 else:r.record('Live Docker reviewed DESeq2','BLOCKED','Needs passing API and Docker preflight')
-                if args.skip_dynamic:r.record('Live Ollama-generated pipeline','SKIP','Not requested (--skip-dynamic)')
-                elif docker_ok and ollama_ok and api_ok:run_case(r,'dynamic','Live Ollama-generated pipeline',args.job_timeout,live=True)
-                else:r.record('Live Ollama-generated pipeline','BLOCKED','Needs passing API, Docker and Ollama preflight')
+                if args.skip_dynamic:r.record('Live LLM-generated pipeline','SKIP','Not requested (--skip-dynamic)')
+                elif docker_ok and llm_ok and api_ok:run_case(r,'dynamic','Live LLM-generated pipeline',args.job_timeout,live=True)
+                else:r.record('Live LLM-generated pipeline','BLOCKED','Needs passing API, Docker and LLM preflight')
     except KeyboardInterrupt:
         r.record('Run interrupted','PARTIAL','User cancelled; inspect any live QA jobs and container labels before deleting reports')
     finally:r.report(final=True)

@@ -40,7 +40,7 @@ class DynamicTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self,*args): pass
             def read(self,*args): return json.dumps({'message':{'content':json.dumps(response())},'done_reason':'stop'}).encode()
-        with patch('backend.services.dynamic_llm.urlopen',return_value=Reply()) as mock, patch.dict('os.environ',{'LLM_BASE_URL':'http://localhost:11434/v1','LLM_MODEL':'phi4-mini:latest'}):
+        with patch('backend.services.dynamic_llm.urlopen',return_value=Reply()) as mock, patch.dict('os.environ',{'GEO_LLM_PROVIDER':'ollama','GEO_LLM_CONTEXT_TOKENS':'6144','LLM_BASE_URL':'http://localhost:11434/v1','LLM_MODEL':'phi4-mini:latest'}):
             self.assertEqual(generate('test',self.root/'raw.json')['action'],'run')
             payload=json.loads(mock.call_args.args[0].data)
             self.assertEqual(payload['options']['num_ctx'],6144)
@@ -168,7 +168,7 @@ class DynamicTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self,*args): pass
             def read(self,*args): return json.dumps({'message':{'content':json.dumps(response())},'done_reason':'stop'}).encode()
-        with patch('backend.services.dynamic_llm.urlopen',return_value=Reply()) as mock, patch.dict('os.environ',{'LLM_BASE_URL':'http://localhost:11434/v1'}):
+        with patch('backend.services.dynamic_llm.urlopen',return_value=Reply()) as mock, patch.dict('os.environ',{'GEO_LLM_PROVIDER':'ollama','GEO_LLM_CONTEXT_TOKENS':'6144','LLM_BASE_URL':'http://localhost:11434/v1'}):
             generate('CURRENT stage: preprocess: inspect',self.root/'raw.json')
             payload=json.loads(mock.call_args.args[0].data)
             self.assertEqual(payload['format']['properties']['action']['enum'],['run'])

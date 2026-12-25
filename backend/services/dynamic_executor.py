@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 from backend.services.dataset_inspector import candidates, inspect_directory, regular, inspect_file
 from backend.services.execution_state import save, read_state, write_json, TERMINAL
-from backend.services.dynamic_llm import generate, build_prompt, generate_plan, build_agent_prompt, OllamaConnectionError
+from backend.services.dynamic_llm import generate, build_prompt, generate_plan, build_agent_prompt, LLMConnectionError, response_metadata
 from backend.services.data_explorer import explore_directory, evidence_summary, contradicted_raw_absence
 from backend.services.count_preparation import choose_count_table, preparation_code, reviewed_design
 from backend.services.verified_deseq2 import requested, contrast_for, analysis_code, REPORT
@@ -236,14 +236,14 @@ def worker(run,state,source,metadata,plan,*,final_validator=None):
                         agent_plan=generate_plan(state['objective'],inventory,summary,run/f'agent_plan_attempt_{plan_attempt}.json',problem)
                         control.check()
                         agent_plan=agent.bind_output_contract(agent_plan,output_contract)
-                        state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'accepted'})
+                        state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'accepted',**response_metadata(run/f'agent_plan_attempt_{plan_attempt}.json')})
                         break
-                    except OllamaConnectionError as e:
-                        state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'infrastructure_error','error':str(e)})
+                    except LLMConnectionError as e:
+                        state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'infrastructure_error','error':str(e),**response_metadata(run/f'agent_plan_attempt_{plan_attempt}.json')})
                         raise
                     except (ValueError,KeyError,TypeError) as e:
                         problem=str(e)[:500]
-                        state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'retryable_error','error':problem})
+                        state['agent_plan_attempts'].append({'attempt':plan_attempt,'status':'retryable_error','error':problem,**response_metadata(run/f'agent_plan_attempt_{plan_attempt}.json')})
                         save(run,state)
                 if not agent_plan:
                     save(run,state,status='failed',error=f'Agent plan invalid after {agent.MAX_PLAN_ATTEMPTS} attempts: '+problem);return
@@ -326,6 +326,7 @@ def worker(run,state,source,metadata,plan,*,final_validator=None):
                     else:
                         result=generate(prompt,folder/'llm_raw.json')
                         record['generator']='llm'
+                        record.update(response_metadata(folder/'llm_raw.json'))
                     control.check()
                     record['reason']=result['reason']
                     if result['action']=='block':
@@ -444,8 +445,12 @@ def worker(run,state,source,metadata,plan,*,final_validator=None):
                 except DependencyBuildError as e:
                     record.update(status='dependency_error',error=str(e))
                     save(run,state,status='infrastructure_error',stage=stage,error=str(e)); return
-                except (InfrastructureError,OllamaConnectionError): raise
+                except LLMConnectionError as e:
+                    record.update(status='infrastructure_error',error=str(e),**response_metadata(folder/'llm_raw.json'))
+                    raise
+                except InfrastructureError: raise
                 except (ValueError,SyntaxError,KeyError,TypeError) as e:
+                    record.update(response_metadata(folder/'llm_raw.json'))
                     control.check()
                     message=str(e)
                     cap=1800 if planned else 850
@@ -472,7 +477,7 @@ def worker(run,state,source,metadata,plan,*,final_validator=None):
         save(run,state,status='executed_unvalidated',stage='finished')
     except control.StopRun as e:
         save(run,state,status='cancelled' if 'Cancellation' in str(e) else 'limit_reached',error=str(e))
-    except (InfrastructureError,OllamaConnectionError) as e:
+    except (InfrastructureError,LLMConnectionError) as e:
         save(run,state,status='infrastructure_error',error=str(e))
     except Exception as e:
         save(run,state,status='failed',error=f'{type(e).__name__}: {str(e)[:1000]}')

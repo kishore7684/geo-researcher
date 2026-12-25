@@ -36,7 +36,7 @@ class VerifiedTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self,*args): pass
             def read(self,*args): return json.dumps({'done_reason':'stop','message':{'content':json.dumps({'action':'run','language':'r','code':'print(1)','reason':'ok'})}}).encode()
-        with tempfile.TemporaryDirectory() as d, patch('backend.services.dynamic_llm.urlopen',return_value=Reply()) as m, patch.dict('os.environ',{'LLM_BASE_URL':'http://localhost:11434/v1'}):
+        with tempfile.TemporaryDirectory() as d, patch('backend.services.dynamic_llm.urlopen',return_value=Reply()) as m, patch.dict('os.environ',{'GEO_LLM_PROVIDER':'ollama','GEO_LLM_CONTEXT_TOKENS':'6144','LLM_BASE_URL':'http://localhost:11434/v1'}):
             generate('CURRENT stage: analysis: Response truncated',Path(d)/'raw.json')
             opts=json.loads(m.call_args.args[0].data)['options']
             self.assertEqual(opts['num_predict'],3000)

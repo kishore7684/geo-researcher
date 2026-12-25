@@ -24,6 +24,8 @@ RAW_PLAN={'stages':[
 
 class AgentTests(unittest.TestCase):
     def setUp(self):
+        env=patch.dict('os.environ',{'GEO_LLM_PROVIDER':'ollama','LLM_BASE_URL':'http://localhost:11434/v1','LLM_MODEL':'phi4-mini:latest','GEO_LLM_CONTEXT_TOKENS':'6144'})
+        env.start();self.addCleanup(env.stop)
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name)
         self.inputs=self.root/'inputs';self.inputs.mkdir()

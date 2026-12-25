@@ -1,8 +1,8 @@
-"""Native Ollama structured output for the dynamic path only."""
+"""Structured dynamic code generation via local Ollama or DeepSeek."""
 import json
 import os
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
 from pathlib import Path
 from backend.services.stage_handoff import compact_handoff, current_stage_objective
@@ -104,10 +104,139 @@ def _context():
     if not 6144<=n<=32768:raise ValueError('GEO_LLM_CONTEXT_TOKENS must be between 6144 and 32768.')
     return n
 
-class OllamaConnectionError(RuntimeError):
-    """Endpoint/transport failure, not a generated plan or script error."""
+class LLMConnectionError(RuntimeError):
+    """Provider/configuration failure rather than a generated code error."""
+
+class OllamaConnectionError(LLMConnectionError):
+    """Backward compatible local provider failure."""
+
+class DeepSeekConnectionError(LLMConnectionError):
+    """Cloud provider configuration, authorization or transport failure."""
+
+def llm_provider():
+    provider=os.getenv('GEO_LLM_PROVIDER','ollama').strip().lower()
+    if provider not in ('ollama','deepseek'):
+        raise LLMConnectionError('GEO_LLM_PROVIDER must be ollama or deepseek.')
+    return provider
+
+def _deepseek_settings():
+    # Explicit operator opt-in only. Never forward a credential to a user
+    # supplied URL or reuse another provider's API key.
+    base=os.getenv('LLM_BASE_URL','https://api.deepseek.com').rstrip('/')
+    if base not in ('https://api.deepseek.com','https://api.deepseek.com/v1'):
+        raise DeepSeekConnectionError('DeepSeek requires LLM_BASE_URL=https://api.deepseek.com.')
+    model=os.getenv('LLM_MODEL','deepseek-flash')
+    if model!='deepseek-flash':
+        raise DeepSeekConnectionError('Set LLM_MODEL=deepseek-flash for this integration.')
+    key=os.getenv('DEEPSEEK_API_KEY','').strip()
+    if not key or any(c.isspace() for c in key) or not key.isascii():
+        raise DeepSeekConnectionError('Set DEEPSEEK_API_KEY in the backend environment.')
+    think=os.getenv('GEO_LLM_THINK','0')
+    if think not in ('0','1'):
+        raise DeepSeekConnectionError('GEO_LLM_THINK must be 0 or 1.')
+    try:budget=int(os.getenv('GEO_DEEPSEEK_MAX_TOKENS','8192' if think=='1' else '4096'))
+    except ValueError:raise DeepSeekConnectionError('GEO_DEEPSEEK_MAX_TOKENS must be an integer.') from None
+    if not 512<=budget<=16384:
+        raise DeepSeekConnectionError('GEO_DEEPSEEK_MAX_TOKENS must be 512–16384.')
+    return model,key,think=='1',budget
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        # Do not send Authorization to any redirected endpoint.
+        return None
+
+def _deepseek_http(path,key,payload=None,timeout=600):
+    if path not in ('/chat/completions','/models'):
+        raise DeepSeekConnectionError('Unsupported DeepSeek endpoint.')
+    url='https://api.deepseek.com'+path
+    req=Request(url,data=None if payload is None else json.dumps(payload).encode('utf-8'),
+                headers={'Content-Type':'application/json','Authorization':'Bearer '+key})
+    try:
+        with build_opener(_NoRedirect()).open(req,timeout=timeout) as f:
+            raw=f.read(512*1024+1)
+    except HTTPError as exc:
+        hints={401:'Check the API key.',402:'Check your DeepSeek balance.',403:'Check account or API access.',
+               429:'Rate limited; wait before rerunning.',400:'Check request parameters.',422:'Check request parameters.'}
+        raise DeepSeekConnectionError(f'DeepSeek HTTP {exc.code}. '+hints.get(exc.code,'Check provider availability.')) from None
+    except (URLError,TimeoutError,ConnectionError,OSError):
+        # Intentionally do not save provider error bodies, request headers or key.
+        raise DeepSeekConnectionError('DeepSeek API connection failed. Check backend internet access and provider availability.') from None
+    if len(raw)>512*1024:
+        raise DeepSeekConnectionError('DeepSeek response exceeded size limit.')
+    try:data=json.loads(raw)
+    except (ValueError,UnicodeError):raise DeepSeekConnectionError('DeepSeek returned an invalid API response.') from None
+    if not isinstance(data,dict) or data.get('error'):
+        raise DeepSeekConnectionError('DeepSeek returned an API error or invalid response.')
+    return data
+
+def deepseek_preflight():
+    model,key,_,_=_deepseek_settings()
+    data=_deepseek_http('/models',key,timeout=15)
+    names=[row['id'] for row in data.get('data',[]) if isinstance(row,dict) and isinstance(row.get('id'),str)]
+    if model not in names:
+        raise DeepSeekConnectionError('Configured model was not found in the DeepSeek model list.')
+    return {'provider':'deepseek','model':model}
+
+def _usage(response):
+    source=response.get('usage')
+    if not isinstance(source,dict):return {}
+    usage={k:source[k] for k in ('prompt_tokens','completion_tokens','total_tokens','prompt_cache_hit_tokens','prompt_cache_miss_tokens','reasoning_tokens')
+           if type(source.get(k)) is int and source[k]>=0}
+    details=source.get('completion_tokens_details')
+    if isinstance(details,dict) and type(details.get('reasoning_tokens')) is int and details['reasoning_tokens']>=0:
+        usage['reasoning_tokens']=details['reasoning_tokens']
+    return usage
+
+def response_metadata(raw_path):
+    """Read safe token counts for the run report, even on schema failure."""
+    try:
+        p=Path(raw_path)
+        if not p.is_file() or p.stat().st_size>512*1024:return {}
+        data=json.loads(p.read_text(encoding='utf-8'))
+        if data.get('provider')!='deepseek':return {}
+        return {'llm_provider':'deepseek','llm_model':'deepseek-flash','llm_usage':_usage(data)}
+    except (OSError,ValueError,AttributeError,TypeError):return {}
+
+def _deepseek_request(system,prompt,schema,raw_path,predict):
+    model,key,thinking,budget=_deepseek_settings()
+    # JSON mode guarantees a JSON object, not schema conformance; pass our
+    # schema and an illustrative shape, then run the existing strict checks.
+    example=({'stages':[{'title':'Example','phase':'analysis','task':'Example only','outputs':['artifact.tsv']}]}
+             if 'stages' in schema['properties'] else
+             {'action':'run','language':'python','code':'print(1)','reason':'Example only'})
+    system=system+'\nReturn only a valid JSON object matching this schema: '+json.dumps(schema,separators=(',',':'))+(
+        '\nExample shape (not the actual task): '+json.dumps(example,separators=(',',':')))
+    payload={'model':model,'stream':False,'messages':[{'role':'system','content':system},{'role':'user','content':prompt}],
+             'response_format':{'type':'json_object'},'max_tokens':budget,
+             'thinking':{'type':'enabled' if thinking else 'disabled'}}
+    if thinking:payload['reasoning_effort']='low'
+    else:payload['temperature']=0.1
+    response=_deepseek_http('/chat/completions',key,payload)
+    try:
+        choice=response['choices'][0]
+        content=choice['message'].get('content')
+        reason=choice.get('finish_reason')
+    except (KeyError,IndexError,TypeError,AttributeError):
+        raise DeepSeekConnectionError('DeepSeek returned an unexpected completion envelope.') from None
+    # Normalize to the existing audit/repair format. Never save reasoning_content
+    # or response headers. Preserve only final content and non-secret usage.
+    Path(raw_path).write_text(json.dumps({'provider':'deepseek','model':model,'message':{'content':content},
+        'done_reason':reason,'usage':_usage(response)},ensure_ascii=False,indent=2),encoding='utf-8')
+    if reason=='length':
+        raise ValueError('Response truncated; generate shorter code, omit comments, use only required artifacts')
+    if reason=='content_filter':
+        raise DeepSeekConnectionError('DeepSeek filtered the completion; no output accepted.')
+    if reason!='stop':
+        raise DeepSeekConnectionError('DeepSeek did not finish normally; no output accepted.')
+    if not isinstance(content,str) or not content.strip():
+        raise ValueError('DeepSeek returned empty JSON content; regenerate a complete JSON object matching the schema.')
+    try:return json.loads(content)
+    except (ValueError,TypeError):raise ValueError('DeepSeek returned invalid JSON; regenerate a complete JSON object matching the schema.') from None
 
 def _request(system,prompt,schema,raw_path,predict):
+    if llm_provider()=='deepseek':
+        return _deepseek_request(system,prompt,schema,raw_path,predict)
+
     base = os.getenv('LLM_BASE_URL','http://localhost:11434/v1')
     url = urlsplit(base)
     if url.scheme != 'http' or url.hostname not in ('localhost','127.0.0.1','::1') or url.port != 11434:
@@ -144,8 +273,11 @@ def generate(prompt, raw_path):
         schema['properties']['action']['enum']=['run']
     flexible=prompt.startswith('CURRENT stage: agent_')
     predict=RETRY_OUTPUT_TOKENS if 'Response truncated' in prompt or (flexible and 'FAILED SOURCE' in prompt) else (2200 if flexible else OUTPUT_TOKENS)
-    if flexible and _context()>=8192:predict=max(predict,3600)
-    return validate(_request(SYSTEM,prompt,schema,raw_path,predict))
+    if flexible and llm_provider()=='ollama' and _context()>=8192:predict=max(predict,3600)
+    result=validate(_request(SYSTEM,prompt,schema,raw_path,predict))
+    if result['action'] not in schema['properties']['action']['enum']:
+        raise ValueError('Stage must return an executable run action, not a refusal.')
+    return result
 
 def generate_plan(objective,inventory,summary,raw_path,feedback=''):
     prompt=agent.plan_prompt(objective,inventory,summary,feedback)

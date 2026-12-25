@@ -131,7 +131,7 @@ class ReportTests(unittest.TestCase):
             def __exit__(self,*args):pass
             def read(self,*args):
                 return json.dumps({'message':{'content':json.dumps(fixtures.response())},'done_reason':'stop'}).encode()
-        with patch.object(dynamic_llm,'urlopen',return_value=Reply()) as request,patch.dict('os.environ',{'LLM_BASE_URL':'http://localhost:11434/v1','LLM_MODEL':'phi4-mini:latest'}):
+        with patch.object(dynamic_llm,'urlopen',return_value=Reply()) as request,patch.dict('os.environ',{'GEO_LLM_PROVIDER':'ollama','GEO_LLM_CONTEXT_TOKENS':'6144','LLM_BASE_URL':'http://localhost:11434/v1','LLM_MODEL':'phi4-mini:latest'}):
             for stage,actions in [('preprocess',['run']),('analysis',['run','block']),('report',['run'])]:
                 with self.subTest(stage=stage):
                     dynamic_llm.generate('CURRENT stage: '+stage+': smoke',self.root/'raw.json')
