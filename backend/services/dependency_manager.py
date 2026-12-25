@@ -18,7 +18,10 @@ PROFILES={
    'smoke':['scanpy','anndata','leidenalg'], 'r':[]},
  'grn': {
    'label':'Gene regulatory networks (Arboreto / GRNBoost2)',
-   'python':['arboreto==0.1.6'],
+   # Arboreto 0.1.6 constructs an empty Dask metadata graph. The
+   # newer dataframe backend rejects it; use the bounded legacy stack.
+   'python':['arboreto==0.1.6','dask[complete]==2024.7.1','distributed==2024.7.1',
+             'numpy==1.26.4','pandas==2.2.3','scikit-learn==1.5.2','scipy==1.13.1'],
    'imports':['arboreto','dask','distributed'],
    'smoke':['arboreto.algo'], 'r':[]},
  'enrichment': {
@@ -150,6 +153,9 @@ def dockerfile(base_tag,base_id,profiles):
     smoke=sorted({s for k in ids for s in PROFILES[k]['smoke']})
     r=sorted({s for k in ids for s in PROFILES[k]['r']})
     lines=[f'FROM {base_tag}', 'USER root', f'LABEL org.georesearch.dependency-key="{key}"']
+    if 'grn' in ids:
+        # Scoped to the derived GRN image; leaves the base and other images unchanged.
+        lines.append('ENV DASK_DATAFRAME__QUERY_PLANNING=False')
     if py:
         lines.append('RUN /opt/geo/bin/python -m pip --isolated install --no-cache-dir --only-binary=:all: --index-url https://pypi.org/simple '+ ' '.join("'"+p+"'" for p in py))
         lines.append('RUN /opt/geo/bin/python -m pip check')
